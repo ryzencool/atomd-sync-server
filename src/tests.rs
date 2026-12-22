@@ -45,7 +45,8 @@ async fn reject_unknown_token_without_db() {
             PgPoolOptions::new().connect_lazy_with(connect_options(Path::new("/nonexistent"))),
         ),
         auth: Arc::new(auth::Auth::fixed(vec![])),
-        storage: storage::Storage::Disk(Path::new("/nonexistent").into()),
+        storage: storage::Storage::disk(Path::new("/nonexistent").into()),
+        transfer: objects::Transfer::DEFAULT,
     });
     assert_eq!(call(&app, "/v1/vaults", "invalid", None).await.0, 401);
 }
@@ -76,7 +77,7 @@ async fn isolated_vaults() {
         .connect_with(options.options([("search_path", schema.as_str())]))
         .await
         .unwrap();
-    assert_eq!(migrate::run(&Db::Pg(db.clone())).await.unwrap(), 7);
+    assert_eq!(migrate::run(&Db::Pg(db.clone())).await.unwrap(), 8);
     assert_eq!(
         migrate::run(&Db::Pg(db.clone())).await.unwrap(),
         0,
@@ -119,7 +120,8 @@ async fn isolated_vaults() {
         events: events.clone(),
         push: None,
         db: Db::Pg(db.clone()),
-        storage: storage::Storage::Disk(root.clone()),
+        storage: storage::Storage::disk(root.clone()),
+        transfer: objects::Transfer::DEFAULT,
         auth: Arc::new(auth::Auth::fixed(tokens)),
     });
     assert_eq!(call(&app, "/readyz", "", None).await.0, 204);
@@ -169,7 +171,7 @@ async fn isolated_vaults() {
         let devices = reply["devices"].as_array().unwrap();
         assert_eq!(devices.len(), if i < 2 { 2 } else { 1 });
         assert_eq!(devices[0]["current"], true);
-        assert_eq!(devices[0].as_object().unwrap().len(), 3);
+        assert_eq!(devices[0].as_object().unwrap().len(), 4);
         assert!(
             devices[0]["createdAtMs"]
                 .as_str()
@@ -327,77 +329,60 @@ async fn isolated_vaults() {
     admin.close().await;
 }
 
-async fn put(app: &Router, path: &str, token: &str, bytes: Vec<u8>) -> u16 {
-    let req = Request::put(path)
-        .header("authorization", format!("Bearer {token}"))
-        .body(Body::from(bytes))
-        .unwrap();
-    app.clone().oneshot(req).await.unwrap().status().as_u16()
-}
-
 #[tokio::test]
-async fn local_body_limits() {
+async fn local_batch_limits() {
     let app = router(App {
         events: events::Hub::default(),
         push: None,
         db: Db::Pg(
             PgPoolOptions::new().connect_lazy_with(connect_options(Path::new("/nonexistent"))),
         ),
-        storage: storage::Storage::Disk("/nonexistent".into()),
+        storage: storage::Storage::disk("/nonexistent".into()),
+        transfer: objects::Transfer::DEFAULT,
         auth: Arc::new(auth::Auth::fixed(vec![("test".into(), Uuid::nil())])),
     });
-    let url = |k: &str| {
-        format!(
-            "/v1/vaults/{}/objects/{}",
-            Uuid::nil(),
-            URL_SAFE_NO_PAD.encode(k)
-        )
-    };
-    for k in [
-        "../outside",
-        "heads/moved",
-        "objects/ab/cd",
-        "packs/123.idx",
-    ] {
-        assert_eq!(put(&app, &url(k), "test", vec![1]).await, 400);
-    }
-    let key = url(&format!("packs/{}", "a".repeat(32)));
-    assert_eq!(put(&app, &key, "test", vec![]).await, 400);
-    assert_eq!(put(&app, &key, "test", vec![0; (8 << 20) + 1]).await, 413);
+    transfer::malformed(&app, &Uuid::nil().to_string(), "test").await;
 }
 
 async fn check_objects(app: &Router, db: &PgPool, id: &str, root: &Path, alice: Uuid) {
-    let path = |key: &str| format!("/v1/vaults/{id}/objects/{}", URL_SAFE_NO_PAD.encode(key));
+    use transfer::{fetch, store};
     let key = format!("objects/ab/{}", "1".repeat(62));
-    let url = path(&key);
     let usage = || {
         sqlx::query_scalar::<_, i64>("SELECT sum(used_bytes)::bigint FROM storage_accounts")
             .fetch_one(db)
     };
-    assert_eq!(put(app, &url, "bob", vec![1]).await, 404);
-    // Simulate failure opening the object directory after the database insert.
+    assert_eq!(store(app, id, "bob", &key, vec![1]).await, 404);
+    // The folder gone after the reservation: the bytes can't land, so
+    // the upload can't complete.
     let moved = root.with_extension("offline");
     std::fs::rename(root, &moved).unwrap();
-    assert_eq!(put(app, &url, "alice", vec![1]).await, 503);
+    assert_eq!(store(app, id, "alice", &key, vec![1]).await, 503);
     std::fs::rename(moved, root).unwrap();
-    assert_eq!(call(app, &url, "alice", None).await.0, 404);
+    assert_eq!(fetch(app, id, "alice", &key).await.0, 404);
     assert_eq!(usage().await.unwrap(), 0);
+    // Under way with another size: refused until it runs out.
+    sqlx::query("UPDATE storage_objects SET reservation_expires_at=now()-interval '1 second' WHERE status='pending'")
+        .execute(db)
+        .await
+        .unwrap();
     let (a, b) = tokio::join!(
-        put(app, &url, "alice", vec![0xff; 300]),
-        put(app, &url, "alice", vec![0xff; 300])
+        store(app, id, "alice", &key, vec![0xff; 300]),
+        store(app, id, "alice", &key, vec![0xff; 300])
     );
-    assert!(matches!((a, b), (201, 204) | (204, 201)));
-    assert_eq!(put(app, &url, "alice", vec![0; 300]).await, 204);
-    assert_eq!(put(app, &url, "alice", vec![0; 299]).await, 409);
-    assert_eq!(call(app, &url, "bob", None).await.0, 404);
-    assert_eq!(call(app, &url, "alice", None).await, (200, vec![0xff; 300]));
+    assert!(
+        matches!((a, b), (201, 201) | (201, 204) | (204, 201)),
+        "{a} {b}"
+    );
+    assert_eq!(store(app, id, "alice", &key, vec![0; 300]).await, 204);
+    assert_eq!(store(app, id, "alice", &key, vec![0; 299]).await, 409);
+    assert_eq!(fetch(app, id, "bob", &key).await.0, 404);
+    assert_eq!(fetch(app, id, "alice", &key).await, (200, vec![0xff; 300]));
     assert_eq!(usage().await.unwrap(), 300);
     let pack = format!("packs/{}", "e".repeat(32));
-    let p = path(&pack);
-    let index = path(&format!("{pack}.idx"));
+    let index = format!("{pack}.idx");
     let (a, b) = tokio::join!(
-        put(app, &p, "alice", vec![3; 500]),
-        put(app, &index, "alice", vec![4; 500])
+        store(app, id, "alice", &pack, vec![3; 500]),
+        store(app, id, "alice", &index, vec![4; 500])
     );
     assert!(matches!((a, b), (201, 507) | (507, 201)));
     assert_eq!(usage().await.unwrap(), 800);
@@ -408,10 +393,39 @@ async fn check_objects(app: &Router, db: &PgPool, id: &str, root: &Path, alice: 
     assert_eq!(entries["entries"][0]["size"], "300");
     assert_eq!(std::fs::read_dir(root).unwrap().count(), 2);
 
-    for n in 0..100 {
-        let url = path(&format!("objects/ab/{n:062x}"));
-        assert_eq!(put(app, &url, "alice", vec![1]).await, 201);
+    let many: Vec<Value> = (0..100)
+        .map(|n| json!({"key": format!("objects/ab/{n:062x}"), "size": "1"}))
+        .collect();
+    let (status, reply) = transfer::post(
+        app,
+        &transfer::prepare_path(id),
+        "alice",
+        json!({ "objects": many }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let mut done = Vec::new();
+    for item in reply["objects"].as_array().unwrap() {
+        let url = item["url"].as_str().unwrap();
+        let sent = transfer::send_to(app, "PUT", url, &item["headers"], vec![1]).await;
+        assert_eq!(sent.0, 201);
+        done.push(json!({"key": item["key"], "uploadId": item["uploadId"]}));
     }
+    let (status, reply) = transfer::post(
+        app,
+        &transfer::complete_path(id),
+        "alice",
+        json!({ "uploads": done }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(
+        reply["uploads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|u| u["result"] == "ready")
+    );
     let first: Value = serde_json::from_slice(&call(app, &list, "alice", None).await.1).unwrap();
     assert_eq!(first["entries"].as_array().unwrap().len(), 100);
     let cursor = first["nextCursor"].as_str().unwrap();
@@ -428,9 +442,9 @@ async fn check_objects(app: &Router, db: &PgPool, id: &str, root: &Path, alice: 
         .execute(db)
         .await
         .unwrap();
-    let big = path(&format!("packs/{}", "a".repeat(32)));
-    assert_eq!(put(app, &big, "alice", vec![9; 65536]).await, 201);
-    assert_eq!(call(app, &big, "alice", None).await.1, vec![9; 65536]);
+    let big = format!("packs/{}", "a".repeat(32));
+    assert_eq!(store(app, id, "alice", &big, vec![9; 65536]).await, 201);
+    assert_eq!(fetch(app, id, "alice", &big).await.1, vec![9; 65536]);
     sqlx::query("UPDATE storage_accounts SET quota_bytes=used_bytes+1024")
         .execute(db)
         .await
@@ -440,8 +454,8 @@ async fn check_objects(app: &Router, db: &PgPool, id: &str, root: &Path, alice: 
         .execute(db)
         .await
         .unwrap();
-    assert_eq!(put(app, &big, "alice", vec![9; 65536]).await, 403);
-    assert_eq!(call(app, &big, "alice", None).await.0, 200);
+    assert_eq!(store(app, id, "alice", &big, vec![9; 65536]).await, 403);
+    assert_eq!(fetch(app, id, "alice", &big).await.0, 200);
 }
 
 async fn json_put(app: &Router, url: &str, token: &str, payload: &Value) -> (u16, Value) {
@@ -653,7 +667,8 @@ async fn session_router(db: &PgPool, root: &Path, grants: &Value) -> Router {
     auth.listen(&db);
     router(App {
         db,
-        storage: storage::Storage::Disk(root.to_owned()),
+        storage: storage::Storage::disk(root.to_owned()),
+        transfer: objects::Transfer::DEFAULT,
         events: events::Hub::default(),
         push: None,
         auth: Arc::new(auth),
@@ -850,116 +865,38 @@ async fn check_session_deadline(
     assert_eq!(call(app, path, refresh, Some(json!({}))).await.0, 401);
 }
 
-// Keep the first PUT in flight while exercising the same account from a
-// second connection. The mock stores only UUID-addressed ciphertext.
+// The same account's files in a bucket: the devices move the bytes
+// straight to it, the server only signs, measures and removes. The
+// budget stays exact throughout (the drift report finds nothing).
 async fn check_s3(db: &PgPool, vault: &str, device: Uuid) {
-    use axum::{body::Bytes, extract::Path as RoutePath, http::Method};
-    use std::{collections::HashMap, sync::Mutex};
-    use tokio::sync::Notify;
-    let blobs = Arc::new(Mutex::new(HashMap::<Uuid, Bytes>::new()));
-    let started = Arc::new(Notify::new());
-    let resume = Arc::new(Notify::new());
-    let endpoint = {
-        let (started, resume, blobs) = (started.clone(), resume.clone(), blobs.clone());
-        move |RoutePath(id): RoutePath<Uuid>, method: Method, headers: HeaderMap, data: Bytes| {
-            let (started, resume, blobs) = (started.clone(), resume.clone(), blobs.clone());
-            async move {
-                use sha2::Digest;
-                assert_eq!(
-                    headers["x-amz-content-sha256"],
-                    hex::encode(sha2::Sha256::digest(&data)).as_str()
-                );
-                assert!(
-                    headers["authorization"]
-                        .to_str()
-                        .unwrap()
-                        .starts_with("AWS4-HMAC-SHA256 Credential=test-id/")
-                );
-                if method == Method::PUT {
-                    if data.as_ref() == b"slow" {
-                        started.notify_one();
-                        resume.notified().await;
-                    }
-                    let bytes = if data.as_ref() == b"truncated" {
-                        Bytes::from_static(b"bad")
-                    } else {
-                        data
-                    };
-                    assert!(blobs.lock().unwrap().insert(id, bytes).is_none());
-                    Bytes::new()
-                } else {
-                    blobs.lock().unwrap().get(&id).unwrap().clone()
-                }
-            }
-        }
-    };
-    let mock = Router::new().route("/atomd-test/atomd/{id}", axum::routing::any(endpoint));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let task = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
-    let app = router(App {
+    let (port, task, _) = transfer::s3_double(false).await;
+    let bob: Uuid = sqlx::query_scalar(
+        "SELECT d.id FROM devices d JOIN accounts a ON a.id=d.account_id WHERE a.subject='bob'",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    let state = App {
         events: events::Hub::default(),
         push: None,
         db: Db::Pg(db.clone()),
-        storage: storage::Storage::s3_unchecked(storage::S3Config {
-            endpoint: format!("http://127.0.0.1:{port}"),
-            bucket: "atomd-test".into(),
-            region: String::new(),
-            prefix: "atomd".into(),
-            access_key: "test-id".into(),
-            secret_key: "test-secret".into(),
-            path_style: false,
-        }),
-        auth: Arc::new(auth::Auth::fixed(vec![("preview".into(), device)])),
-    });
-    let path = |n: u8| {
-        format!(
-            "/v1/vaults/{vault}/objects/{}",
-            URL_SAFE_NO_PAD.encode(format!("packs/{n:032x}"))
-        )
+        storage: transfer::s3_storage(port),
+        transfer: objects::Transfer::DEFAULT,
+        auth: Arc::new(auth::Auth::fixed(vec![
+            ("preview".into(), device),
+            ("stranger".into(), bob),
+        ])),
     };
-    let id: Uuid = vault.parse().unwrap();
-    let budget = || {
-        sqlx::query_as::<_,(i64,i64)>("SELECT used_bytes,reserved_bytes FROM storage_accounts WHERE account_id=(SELECT billing_account_id FROM vaults WHERE id=$1) FOR UPDATE NOWAIT").bind(id).fetch_one(db)
-    };
-    let (before, held) = budget().await.unwrap();
-    assert_eq!(held, 0);
-    let url = path(20);
-    let old = {
-        let app = app.clone();
-        let url = url.clone();
-        tokio::spawn(async move { put(&app, &url, "preview", b"slow".to_vec()).await })
-    };
-    tokio::time::timeout(Duration::from_secs(3), started.notified())
-        .await
-        .unwrap();
-    assert_eq!(budget().await.unwrap(), (before, 4));
-    let pending = storage(&app, "preview").await;
-    assert_eq!(pending["reservedBytes"], "4");
-    assert_eq!(pending["usedBytes"], before.to_string());
-    assert_eq!(pending["expired"], false);
+    let app = router(state.clone());
+    transfer::no_blobs_on_s3(&app).await;
+    transfer::direct(&state, vault, "preview", "stranger", false).await;
     assert!(audit(db).await.is_empty());
-    assert_eq!(call(&app, &url, "preview", None).await.0, 404);
-    assert_eq!(put(&app, &path(21), "preview", vec![0; 1021]).await, 507);
-    sqlx::query("UPDATE storage_objects SET reservation_expires_at=now()-interval '1 second' WHERE vault_id=$1 AND status='pending'").bind(id).execute(db).await.unwrap();
-    let expired = audit(db).await;
-    assert_eq!(expired.len(), 1);
-    assert_eq!(expired[0].5, 4);
-    assert_eq!(budget().await.unwrap(), (before, 4));
-    assert_eq!(put(&app, &url, "preview", b"next".to_vec()).await, 201);
-    resume.notify_one();
-    assert_eq!(old.await.unwrap(), 409);
-    assert_eq!(put(&app, &url, "preview", b"late".to_vec()).await, 204);
+    let key = format!("packs/{:032x}", 21);
     assert_eq!(
-        call(&app, &url, "preview", None).await,
-        (200, b"next".to_vec())
+        transfer::store(&app, vault, "preview", &key, vec![0; 1021]).await,
+        507
     );
-    assert_eq!(
-        put(&app, &path(22), "preview", b"truncated".to_vec()).await,
-        503
-    );
-    assert_eq!(call(&app, &path(22), "preview", None).await.0, 404);
-    assert_eq!(budget().await.unwrap(), (before + 4, 0));
+    assert!(audit(db).await.is_empty());
     task.abort();
 }
 
@@ -1076,7 +1013,8 @@ async fn check_device_revocation(db: &PgPool, root: &Path, outsider: Uuid) {
     // the original fixed credentials again.
     let restarted = router(App {
         db: Db::Pg(db.clone()),
-        storage: storage::Storage::Disk(root.to_owned()),
+        storage: storage::Storage::disk(root.to_owned()),
+        transfer: objects::Transfer::DEFAULT,
         events: events::Hub::default(),
         push: None,
         auth: Arc::new(auth::Auth::fixed(vec![("old".to_owned(), ids[1])])),
@@ -1092,3 +1030,4 @@ async fn check_device_revocation(db: &PgPool, root: &Path, outsider: Uuid) {
 }
 
 mod sqlite;
+mod transfer;

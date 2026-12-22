@@ -12,14 +12,17 @@ services:
     environment:
       ATOMD_DATABASE_URL: sqlite:///data/atomd-sync.db
       ATOMD_QUOTA: ${ATOMD_QUOTA:-}
+      ATOMD_GRANT_SECONDS: ${ATOMD_GRANT_SECONDS:-}
       # An S3-compatible bucket instead of the files volume (see .env.example).
       ATOMD_S3_ENDPOINT: ${ATOMD_S3_ENDPOINT:-}
+      ATOMD_S3_PUBLIC_ENDPOINT: ${ATOMD_S3_PUBLIC_ENDPOINT:-}
       ATOMD_S3_BUCKET: ${ATOMD_S3_BUCKET:-}
       ATOMD_S3_REGION: ${ATOMD_S3_REGION:-}
       ATOMD_S3_PREFIX: ${ATOMD_S3_PREFIX:-}
       ATOMD_S3_ACCESS_KEY: ${ATOMD_S3_ACCESS_KEY:-}
       ATOMD_S3_SECRET_KEY: ${ATOMD_S3_SECRET_KEY:-}
       ATOMD_S3_PATH_STYLE: ${ATOMD_S3_PATH_STYLE:-}
+      ATOMD_S3_NO_OVERWRITE: ${ATOMD_S3_NO_OVERWRITE:-}
     ports:
       - "${ATOMD_BIND:-0.0.0.0}:${ATOMD_PORT:-8787}:8787"
     volumes:

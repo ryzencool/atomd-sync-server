@@ -32,6 +32,8 @@ struct App {
     push: Option<push::Push>,
     db: Db,
     storage: storage::Storage,
+    /// How long the URLs for objects' bytes stay valid.
+    transfer: objects::Transfer,
     auth: Arc<auth::Auth>,
 }
 
@@ -128,14 +130,23 @@ impl Database {
                 Some("true" | "1") => true,
                 Some(_) => return Err("ATOMD_S3_PATH_STYLE: true or false".into()),
             };
+            let no_overwrite = match var("ATOMD_S3_NO_OVERWRITE").as_deref() {
+                None => None,
+                Some("if-none-match") => Some(storage::NoOverwrite::IfNoneMatch),
+                Some("oss") => Some(storage::NoOverwrite::Oss),
+                Some("off") => Some(storage::NoOverwrite::Off),
+                Some(_) => return Err("ATOMD_S3_NO_OVERWRITE: if-none-match, oss or off".into()),
+            };
             let cfg = storage::S3Config {
                 endpoint,
+                public_endpoint: var("ATOMD_S3_PUBLIC_ENDPOINT").unwrap_or_default(),
                 bucket: var("ATOMD_S3_BUCKET").ok_or("set ATOMD_S3_BUCKET")?,
                 region: var("ATOMD_S3_REGION").unwrap_or_default(),
                 prefix: var("ATOMD_S3_PREFIX").unwrap_or_default(),
                 access_key: var("ATOMD_S3_ACCESS_KEY").unwrap_or_default(),
                 secret_key: var("ATOMD_S3_SECRET_KEY").unwrap_or_default(),
                 path_style,
+                no_overwrite,
             };
             return Ok(storage::Storage::s3(cfg).await?);
         }
@@ -154,7 +165,7 @@ impl Database {
             }
         };
         std::fs::create_dir_all(&root)?;
-        Ok(storage::Storage::Disk(root))
+        Ok(storage::Storage::disk(root))
     }
 }
 
@@ -258,12 +269,18 @@ fn router(app: App) -> Router {
         )
         .route("/v1/vaults/{id}/devices/{device}", put(heads::register))
         .route("/v1/vaults/{id}/heads/{device}", put(heads::publish))
-        .layer(DefaultBodyLimit::max(32768))
-        .route(
-            "/v1/vaults/{id}/objects/{key}",
-            get(objects::download).put(objects::upload),
-        )
         .route("/v1/vaults/{id}/entries", get(objects::entries))
+        .layer(DefaultBodyLimit::max(32768))
+        // A batch of up to 512 objects: the routes above keep their own limit.
+        .route("/v1/vaults/{id}/objects/prepare", post(objects::prepare))
+        .route("/v1/vaults/{id}/objects/complete", post(objects::complete))
+        .route("/v1/vaults/{id}/objects/download", post(objects::download))
+        .layer(DefaultBodyLimit::max(objects::BATCH_BODY))
+        // No session: the token is the grant (disk storage only).
+        .route(
+            "/v1/blobs/{token}",
+            get(objects::blob_get).put(objects::blob_put),
+        )
         .layer(axum::middleware::map_response(
             |mut response: axum::response::Response| async move {
                 response.headers_mut().insert(
@@ -289,11 +306,17 @@ ENVIRONMENT
     ATOMD_DATABASE_URL   postgres://user:password@host:5432/database (a database of its own),
                          or sqlite:///absolute/path/sync.db (a file of its own, one server process)
     ATOMD_DATA           absolute folder for the vaults' encrypted files, or a bucket:
-    ATOMD_S3_ENDPOINT    https://s3.<region>.amazonaws.com, an R2 or MinIO address
+    ATOMD_S3_ENDPOINT    https://s3.<region>.amazonaws.com, an R2, MinIO or OSS address:
+                         where this server reaches the bucket (OSS: may be the internal one)
+      ATOMD_S3_PUBLIC_ENDPOINT (where devices reach it; default: ATOMD_S3_ENDPOINT),
       ATOMD_S3_BUCKET, ATOMD_S3_ACCESS_KEY, ATOMD_S3_SECRET_KEY,
-      ATOMD_S3_REGION (default: from the address, else us-east-1; R2: auto),
+      ATOMD_S3_REGION (default: from an AWS or OSS address, else us-east-1; R2: auto),
       ATOMD_S3_PREFIX (a folder in the bucket), ATOMD_S3_PATH_STYLE (true for
-      endpoint/bucket addresses; always for an IP address or a one-word host)
+      endpoint/bucket addresses; always for an IP address or a one-word host),
+      ATOMD_S3_NO_OVERWRITE (if-none-match, oss or off; default: oss on
+      aliyuncs.com, else if-none-match)
+    ATOMD_GRANT_SECONDS  how long a device's URL to upload or download a file works
+                         (default 900)
     ATOMD_LISTEN         address to listen on (default 127.0.0.1:8787)
     ATOMD_QUOTA          bytes each new account may store (default: no limit)
     ATOMD_SIGN_IN        code (default) or dino
@@ -313,6 +336,27 @@ fn bytes(var: &str) -> std::result::Result<Option<i64>, Box<dyn std::error::Erro
                 .ok_or(format!("{var}: a number of bytes"))?,
         )),
         None => Ok(None),
+    }
+}
+
+/// `ATOMD_GRANT_SECONDS`: 1 to 3600, default 900.
+fn transfer_from_env() -> std::result::Result<objects::Transfer, Box<dyn std::error::Error>> {
+    match env::var("ATOMD_GRANT_SECONDS")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+    {
+        None => Ok(objects::Transfer::DEFAULT),
+        Some(v) => {
+            let seconds = v
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .filter(|s| (1..=3600).contains(s))
+                .ok_or("ATOMD_GRANT_SECONDS: 1 to 3600")?;
+            Ok(objects::Transfer {
+                grant: Duration::from_secs(seconds),
+            })
+        }
     }
 }
 
@@ -409,6 +453,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let mut routes = Router::new().route("/healthz", get(async || "ok\n"));
     if let Some(database) = database {
         let auth = auth_from_env()?;
+        let transfer = transfer_from_env()?;
         let db = database.connect().await?;
         let applied = migrate::run(&db).await?;
         if applied > 0 {
@@ -430,13 +475,24 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         if push.is_some() {
             eprintln!("Waking apps through Apple's push service.");
         }
-        routes = routes.merge(router(App {
+        let app = App {
             events: events::Hub::default(),
             push,
             storage,
+            transfer,
             db,
             auth: Arc::new(auth),
-        }));
+        };
+        // Reservations that ran out go back; what their uploads left goes.
+        let sweeper = app.clone();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(transfer.sweep_every());
+            loop {
+                every.tick().await;
+                objects::sweep(&sweeper).await;
+            }
+        });
+        routes = routes.merge(router(app));
     } else {
         routes = routes.route("/readyz", get(async || StatusCode::SERVICE_UNAVAILABLE));
     }

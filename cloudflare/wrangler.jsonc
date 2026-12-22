@@ -1,0 +1,25 @@
+// atomd sync server on Cloudflare Workers. "Deploy to Cloudflare" makes the
+// Durable Object (all accounts, vaults and heads, in its SQLite storage)
+// and the R2 bucket (the vaults' encrypted files) named here.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "atomd-sync",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  // Workers Logs: where the first sign-in code shows.
+  "observability": { "enabled": true },
+  "durable_objects": {
+    "bindings": [{ "name": "SERVER", "class_name": "SyncServer" }]
+  },
+  // SQLite-backed (the free plan's kind of Durable Object).
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["SyncServer"] }],
+  "r2_buckets": [{ "binding": "FILES", "bucket_name": "atomd-sync-files" }],
+  "vars": {
+    // Bytes each new account may store; empty: no limit.
+    "ATOMD_QUOTA": "",
+    // How long a device's URL to upload or download a file works, in
+    // seconds (1 to 3600); empty: 900.
+    "ATOMD_GRANT_SECONDS": ""
+  }
+}

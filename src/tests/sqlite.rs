@@ -59,20 +59,22 @@ async fn sqlite_server() {
     let dir = scratch();
     let url = format!("sqlite://{}", dir.join("sync.db").display());
     let db = Db::Lite(db::open_sqlite(&url).await.unwrap());
-    assert_eq!(migrate::run(&db).await.unwrap(), 2);
+    assert_eq!(migrate::run(&db).await.unwrap(), 3);
     assert_eq!(migrate::run(&db).await.unwrap(), 0, "applied once");
     let files = dir.join("files");
     std::fs::create_dir_all(&files).unwrap();
     let first = auth::first_code(&db).await.unwrap().unwrap();
-    let app = router(App {
+    let server = App {
         events: events::Hub::default(),
         push: None,
         db: db.clone(),
-        storage: storage::Storage::Disk(files.clone()),
+        storage: storage::Storage::disk(files.clone()),
+        transfer: objects::Transfer::DEFAULT,
         auth: Arc::new(auth::Auth::codes(auth::Codes {
             quota: Some(100_000),
         })),
-    });
+    };
+    let app = router(server.clone());
     assert_eq!(call(&app, "/readyz", "", None).await.0, 204);
     assert_eq!(
         parse(&call(&app, "/v1/info", "", None).await.1)["signIn"],
@@ -268,23 +270,22 @@ async fn sqlite_server() {
     assert_eq!(state(&app, &id, &phone, &tag).await.0, 304);
 
     // Files: admitted once, counted, listed, and a lost upload given back.
-    let object = |key: &str| format!("/v1/vaults/{id}/objects/{}", URL_SAFE_NO_PAD.encode(key));
+    use transfer::{fetch, store};
     let key = format!("objects/ab/{}", "1".repeat(62));
-    let url = object(&key);
     let (a, b) = tokio::join!(
-        put(&app, &url, &laptop, vec![7; 300]),
-        put(&app, &url, &phone, vec![7; 300])
+        store(&app, &id, &laptop, &key, vec![7; 300]),
+        store(&app, &id, &phone, &key, vec![7; 300])
     );
-    assert!(matches!((a, b), (201, 204) | (204, 201)));
-    assert_eq!(put(&app, &object(&key), &laptop, vec![7; 299]).await, 409);
-    assert_eq!(
-        call(&app, &object(&key), &phone, None).await,
-        (200, vec![7; 300])
+    assert!(
+        matches!((a, b), (201, 201) | (201, 204) | (204, 201)),
+        "{a} {b}"
     );
+    assert_eq!(store(&app, &id, &laptop, &key, vec![7; 299]).await, 409);
+    assert_eq!(fetch(&app, &id, &phone, &key).await, (200, vec![7; 300]));
     let pack = format!("packs/{}", "e".repeat(32));
-    assert_eq!(put(&app, &object(&pack), &laptop, vec![3; 500]).await, 201);
+    assert_eq!(store(&app, &id, &laptop, &pack, vec![3; 500]).await, 201);
     assert_eq!(
-        put(&app, &object(&format!("{pack}.idx")), &laptop, vec![4; 50]).await,
+        store(&app, &id, &laptop, &format!("{pack}.idx"), vec![4; 50]).await,
         201
     );
     let listing = parse(
@@ -331,10 +332,11 @@ async fn sqlite_server() {
         .unwrap();
     assert_eq!(storage(&app, &laptop).await["reservedBytes"], "40");
     assert_eq!(
-        put(
+        store(
             &app,
-            &object(&format!("packs/{}", "a".repeat(32))),
+            &id,
             &laptop,
+            &format!("packs/{}", "a".repeat(32)),
             vec![1; 10]
         )
         .await,
@@ -346,15 +348,46 @@ async fn sqlite_server() {
         (Some("0"), Some("860"))
     );
     assert_eq!(
-        put(
+        store(
             &app,
-            &object(&format!("packs/{}", "b".repeat(32))),
+            &id,
             &laptop,
+            &format!("packs/{}", "b".repeat(32)),
             vec![1; 100_000]
         )
         .await,
         507
     );
+    // A batch past the quota: what fits is reserved, the rest refused.
+    let (status, reply) = transfer::post(
+        &app,
+        &transfer::prepare_path(&id),
+        &laptop,
+        json!({"objects":[
+            {"key": format!("packs/{}", "b".repeat(32)), "size": "1000"},
+            {"key": format!("packs/{}", "c".repeat(32)), "size": "99000"},
+            {"key": key, "size": "300"},
+        ]}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let results: Vec<_> = reply["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| (o["result"].as_str().unwrap(), o["error"].as_u64()))
+        .collect();
+    assert_eq!(
+        results,
+        [("upload", None), ("refused", Some(507)), ("existing", None)]
+    );
+    assert_eq!(storage(&app, &laptop).await["reservedBytes"], "1000");
+    sqlx::query("UPDATE storage_objects SET reservation_expires_at=0 WHERE status='pending'")
+        .execute(pool)
+        .await
+        .unwrap();
+    objects::sweep(&server).await;
+    assert_eq!(storage(&app, &laptop).await["reservedBytes"], "0");
     assert_eq!(std::fs::read_dir(&files).unwrap().count(), 4);
 
     // Adding a device: hello, answer, outcome.
@@ -546,7 +579,8 @@ async fn sqlite_push() {
         events: events::Hub::default(),
         push: Some(push::Push::start(db.clone(), push::Gateway::Record(tx))),
         db: db.clone(),
-        storage: storage::Storage::Disk(files),
+        storage: storage::Storage::disk(files),
+        transfer: objects::Transfer::DEFAULT,
         auth: Arc::new(auth::Auth::codes(auth::Codes { quota: None })),
     });
     assert_eq!(
@@ -643,5 +677,66 @@ async fn sqlite_push() {
         .await
         .unwrap();
     assert_eq!(left, 0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The object flow on disk (`/v1/blobs`) and on an S3 bucket (presigned
+/// URLs), each with its malformed requests and its run-out grants.
+#[tokio::test]
+async fn sqlite_direct_transfer() {
+    let dir = scratch();
+    let url = format!("sqlite://{}", dir.join("sync.db").display());
+    let db = Db::Lite(db::open_sqlite(&url).await.unwrap());
+    migrate::run(&db).await.unwrap();
+    let files = dir.join("files");
+    std::fs::create_dir_all(&files).unwrap();
+    let first = auth::first_code(&db).await.unwrap().unwrap();
+    let auth = Arc::new(auth::Auth::codes(auth::Codes {
+        quota: Some(100_000),
+    }));
+    let disk = App {
+        events: events::Hub::default(),
+        push: None,
+        db: db.clone(),
+        storage: storage::Storage::disk(files.clone()),
+        transfer: objects::Transfer::DEFAULT,
+        auth,
+    };
+    let app = router(disk.clone());
+    let (owner, _) = sign_in(&app, &first).await;
+    let invited = auth::new_code(&db, None, None, 60).await.unwrap();
+    let (stranger, _) = sign_in(&app, &invited).await;
+    let (status, body) = call(&app, "/v1/vaults", &owner, Some(payload(&"07".repeat(16)))).await;
+    assert_eq!(status, 201);
+    let vault = parse(&body)["id"].as_str().unwrap().to_owned();
+    transfer::malformed(&app, &vault, &owner).await;
+    transfer::direct(&disk, &vault, &owner, &stranger, false).await;
+    // What is on disk: the one object kept, no partial file left.
+    let names: Vec<String> = std::fs::read_dir(&files)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(names.len(), 1, "{names:?}");
+
+    // The same server with its files in a bucket.
+    let (port, task, blobs) = transfer::s3_double(true).await;
+    let bucket = App {
+        storage: transfer::s3_storage(port),
+        ..disk
+    };
+    let app = router(bucket.clone());
+    transfer::no_blobs_on_s3(&app).await;
+    let (status, body) = call(
+        &app,
+        "/v1/vaults",
+        &stranger,
+        Some(payload(&"08".repeat(16))),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let vault = parse(&body)["id"].as_str().unwrap().to_owned();
+    transfer::direct(&bucket, &vault, &stranger, &owner, true).await;
+    assert_eq!(blobs.lock().unwrap().len(), 1);
+    task.abort();
     std::fs::remove_dir_all(&dir).unwrap();
 }

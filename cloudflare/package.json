@@ -1,0 +1,40 @@
+{
+  "name": "atomd-sync-server-cloudflare",
+  "version": "0.2.0",
+  "private": true,
+  "description": "atomd sync server on Cloudflare Workers (Durable Object + R2)",
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "check": "tsc",
+    "test": "vitest run",
+    "test:rust": "ATOMD_TEST_TARGET=rust vitest run"
+  },
+  "cloudflare": {
+    "bindings": {
+      "SERVER": {
+        "description": "The whole server: accounts, devices, vaults and heads, in one Durable Object."
+      },
+      "FILES": {
+        "description": "The vaults’ encrypted files. Only ciphertext reaches it."
+      },
+      "ATOMD_QUOTA": {
+        "description": "Bytes each new account may store. Leave empty for no limit."
+      },
+      "ATOMD_GRANT_SECONDS": {
+        "description": "How long a device's link to upload or download a file works, in seconds. Leave empty for 900."
+      }
+    }
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261203.1",
+    "@types/node": "24.19.4",
+    "@types/ws": "8.18.1",
+    "typescript": "5.9.3",
+    "vitest": "5.1.1",
+    "wrangler": "4.171.1",
+    "ws": "8.23.1"
+  }
+}

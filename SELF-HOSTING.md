@@ -77,27 +77,49 @@ docker compose exec sync atomd-sync-server invite --days 1
 | `ATOMD_BIND` | 监听哪个网卡，默认 `0.0.0.0`；前面有反向代理时改成 `127.0.0.1` |
 | `ATOMD_PORT` | 对外端口，默认 `8787` |
 | `ATOMD_QUOTA` | 每个新账号最多存多少字节；空着不限 |
+| `ATOMD_GRANT_SECONDS` | 设备上传、下载文件的地址多久有效（秒）；空着是 900（15 分钟） |
 
 改完执行 `docker compose up -d` 生效。
 
 ## 用对象存储存文件
 
-文件默认存在 `files` 数据卷里。也可以存到任何兼容 S3 的对象存储：AWS S3、Cloudflare R2、阿里云 OSS、腾讯云 COS、Backblaze B2，或自建的 SeaweedFS、Garage 等。数据库仍然在本机。
+文件默认存在 `files` 数据卷里。也可以存到任何兼容 S3 的对象存储：AWS S3、Cloudflare R2、阿里云 OSS、腾讯云 COS、Backblaze B2，或自建的 SeaweedFS、Garage、MinIO 等。数据库仍然在本机。
+
+设备上传和下载文件时**直接连存储桶**：服务只给设备签发一个短期地址（预签名 URL），文件的字节不经过这台服务器。所以存储桶要能被设备访问到，服务器的带宽也不会被文件占用。
 
 先在对象存储里建一个存储桶，再建一个只能读写这个桶的密钥，然后在 `.env` 里填：
 
 | 变量 | 说明 |
 | --- | --- |
-| `ATOMD_S3_ENDPOINT` | 服务地址，例如 `https://s3.us-east-1.amazonaws.com`、`https://账户ID.r2.cloudflarestorage.com`、`https://oss-cn-hangzhou.aliyuncs.com` |
+| `ATOMD_S3_ENDPOINT` | 服务器连存储桶用的地址，例如 `https://s3.us-east-1.amazonaws.com`、`https://账户ID.r2.cloudflarestorage.com`、`https://oss-cn-heyuan-internal.aliyuncs.com` |
+| `ATOMD_S3_PUBLIC_ENDPOINT` | 设备连存储桶用的地址；空着就和上面一样。服务器走内网地址、容器名或 IP 时必须填设备能访问的地址。须是 https（服务本身用 http 时也可以是 http） |
 | `ATOMD_S3_BUCKET` | 存储桶名 |
 | `ATOMD_S3_ACCESS_KEY` / `ATOMD_S3_SECRET_KEY` | 密钥 |
-| `ATOMD_S3_REGION` | 区域；AWS 地址里带的会自动识别，R2 填 `auto`，其他服务按它的 S3 兼容文档填写（空着默认 `us-east-1`） |
+| `ATOMD_S3_REGION` | 区域；AWS 和阿里云 OSS 的地址会自动识别，R2 填 `auto`，其他服务按它的 S3 兼容文档填写（空着默认 `us-east-1`） |
 | `ATOMD_S3_PREFIX` | 桶里的文件夹，例如 `atomd`；空着就放在桶的根目录 |
 | `ATOMD_S3_PATH_STYLE` | 填 `true` 时用 `地址/桶名/文件` 的形式（多数自建服务需要）；IP 地址或容器名这类地址会自动这样用 |
+| `ATOMD_S3_NO_OVERWRITE` | 怎样要求存储桶不覆盖已有文件：`if-none-match`（AWS S3、R2、MinIO）、`oss`（阿里云 OSS）或 `off`（都不支持的存储）。空着时 `aliyuncs.com` 的地址用 `oss`，其他用 `if-none-match` |
 
-`docker compose up -d` 后看 `docker compose logs sync`：服务启动时会写入并读回一个检查文件（`atomd-check`），地址、桶名或密钥不对时直接报错退出，不会等到设备上传时才发现。
+**例子：阿里云 OSS（河源）**，同步服务跑在同地域的阿里云服务器上。服务器走内网（不花外网流量），设备走外网：
+
+```sh
+ATOMD_S3_ENDPOINT=https://oss-cn-heyuan-internal.aliyuncs.com
+ATOMD_S3_PUBLIC_ENDPOINT=https://oss-cn-heyuan.aliyuncs.com
+ATOMD_S3_BUCKET=你的桶名
+ATOMD_S3_ACCESS_KEY=…
+ATOMD_S3_SECRET_KEY=…
+ATOMD_S3_PREFIX=atomd
+```
+
+区域自动识别为 `oss-cn-heyuan`（不对时用 `ATOMD_S3_REGION` 改），防覆盖自动用 OSS 的 `x-oss-forbid-overwrite`。服务器不在阿里云上时，两个地址都填外网的 `https://oss-cn-heyuan.aliyuncs.com`（或只填 `ATOMD_S3_ENDPOINT`）。App 不是网页，存储桶不需要设置跨域（CORS）。
+
+`docker compose up -d` 后看 `docker compose logs sync`：服务启动时会写入并读回一个检查文件（`atomd-check`），地址、桶名或密钥不对时直接报错退出，不会等到设备上传时才发现。它还会试一次不覆盖写入，存储不支持时在日志里提醒。
+
+**建议给存储桶开版本控制**，再加一条生命周期规则：旧版本保留 30 天后删除。这样误删或被覆盖的文件，30 天内都能找回。开了版本控制，服务在确认上传时会记下这个文件的版本号，以后发给设备的下载地址都锁定这个版本：即使有人用还没过期的上传地址覆盖了文件，设备下载到的仍是原来的内容。给本服务的密钥要有读取指定版本的权限（AWS `s3:GetObjectVersion`，阿里云 `oss:GetObjectVersion`），但不要给彻底删除版本的权限（`s3:DeleteObjectVersion` / `oss:DeleteObjectVersion`）。这样就算服务器被攻破，旧版本也删不掉。阿里云 OSS 开了版本控制后不再执行防覆盖设置，启动日志会说明这一点，这是正常的。
 
 上传的都是设备上加密过的密文，对象存储的服务商也看不到内容。从本机硬盘换到对象存储时，旧文件不会自动搬过去：要么把 `files` 数据卷里的文件按原名传到桶里的同一文件夹，要么从空的服务端重新开始。
+
+不用对象存储时也是同一套流程：设备拿到的地址指回本服务（`/v1/blobs/…`），服务把文件写到 `files` 数据卷。重启服务会让还没用完的地址失效，设备会自动重新要。
 
 ## HTTPS
 
@@ -107,7 +129,7 @@ docker compose exec sync atomd-sync-server invite --days 1
 2. `.env` 里设 `ATOMD_BIND=127.0.0.1`，`docker compose up -d`。
 3. 把 `Caddyfile.example` 里的域名改成你的，用它运行 Caddy（`caddy run --config Caddyfile.example`，或装成系统服务）。
 
-已经有 Nginx、Traefik 等也可以，转发到 `127.0.0.1:8787` 即可，记得允许 WebSocket（`/v1/events`）。
+已经有 Nginx、Traefik 等也可以，转发到 `127.0.0.1:8787` 即可，记得允许 WebSocket（`/v1/events`）。文件存在本机硬盘时，上传经过代理：单个文件最大 8 MiB，代理的请求体上限要不小于它（Nginx 的 `client_max_body_size 9m`）。
 
 ## 备份与恢复
 
@@ -157,7 +179,7 @@ docker compose up -d
 ## 目前的限制
 
 - 单实例：不要对同一个数据库同时跑多个服务实例（实时通知不跨实例；SQLite 的文件也只能由一个服务进程使用，`invite` 这类命令可以同时运行）。
-- 删掉的密文文件暂时不会自动回收，占用只增不减。
+- 删掉的密文文件暂时不会自动回收，占用只增不减（传了一半、没完成的上传会自动清掉）。
 - 还不能把一个库共享给另一个账号。
 
 ## 许可证

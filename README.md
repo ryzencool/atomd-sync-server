@@ -3,6 +3,7 @@
 atomd 笔记库的同步服务端：官方的 atomd Sync 和用户自部署的服务器是同一份代码。服务端只存密文——笔记内容、文件名和库名都在设备上加密，服务器看不到。协议见 [protocol-v1.md](protocol-v1.md)。
 
 - **自己部署**：看 [SELF-HOSTING.md](SELF-HOSTING.md)，一条 `docker compose up -d` 起服务；数据库用 SQLite（一个容器）或 PostgreSQL。镜像 `ghcr.io/ryzencool/atomd-sync-server`，支持 x86 和 ARM。
+- **没有自己的机器**：[cloudflare/](cloudflare/README.md) 是同一套协议的 Cloudflare Workers 版（Durable Object + R2），点一下按钮部署到自己的 Cloudflare 账号，免费套餐够个人用；没有推送，只有一个账号。
 - **许可证**：AGPL-3.0-only，见 [LICENSE](LICENSE)。
 - **参与**：见 [CONTRIBUTING.md](CONTRIBUTING.md)；安全问题请按 [SECURITY.md](SECURITY.md) 私下报告。
 
@@ -31,14 +32,19 @@ cargo run --locked
 | --- | --- |
 | `ATOMD_DATABASE_URL` | `postgres://用户:密码@主机:端口/库名`，本服务独占的库；或 `sqlite:///绝对路径.db`，本服务独占的文件（没有就新建） |
 | `ATOMD_DATA` | 存放密文文件的绝对路径（不用对象存储时） |
-| `ATOMD_S3_ENDPOINT` 等 | 密文文件存到兼容 S3 的存储桶，见下面「对象传输」 |
+| `ATOMD_S3_ENDPOINT` 等 | 密文文件存到兼容 S3 的存储桶，见下面「文件传输」 |
 | `ATOMD_LISTEN` | 监听地址，默认 `127.0.0.1:8787`；容器里是 `0.0.0.0:8787` |
 | `ATOMD_QUOTA` | 每个新账号可用的字节数；空着表示不限 |
+| `ATOMD_GRANT_SECONDS` | 设备上传、下载文件的地址多久有效（秒，1 至 3600），默认 900 |
 | `ATOMD_SIGN_IN` | `code`（默认，登录码）或 `dino`（Dino ID，官方服务用） |
 
 子命令：`atomd-sync-server migrate` 只升级数据库；`atomd-sync-server invite [--days N]` 打印一个新账号的邀请码（默认 7 天有效）；`--help`、`--version`。
 
 公开接口 `GET /v1/info` 返回 `{service:"atomd-sync", version, signIn}`，App 连接前用它确认对方是 atomd 同步服务、用哪种方式登录。`/healthz` 总是 200；`/readyz` 在数据库可用且表齐全时 204。
+
+## Cloudflare Workers 版
+
+`cloudflare/` 用 TypeScript 在 Cloudflare Workers 上重写了本服务：所有状态在一个 SQLite Durable Object 里，密文文件在 R2，WebSocket 挂在 Durable Object 上。接口、状态码和 JSON 和本服务一致，App 不用改。`cloudflare/test/contract.test.ts` 是只走 HTTP/WebSocket 的契约测试，在 `cloudflare/` 下 `npm test` 跑 Worker（本机 `wrangler dev`），`npm run test:rust` 跑本服务；改接口时两边都要过。部署和区别见 [cloudflare/README.md](cloudflare/README.md)。
 
 ## 登录方式
 
@@ -63,7 +69,7 @@ cargo run --locked
 - **发布**：在 atomd 主仓库里提交后运行 `scripts/publish-sync-server.sh` 把本目录同步到公开仓库；`… release` 再按 `Cargo.toml` 的版本打标签，GitHub Actions 构建镜像、发 Release（说明取自 [CHANGELOG.md](CHANGELOG.md)）。
 - **自部署流程**：`docker build -t ghcr.io/ryzencool/atomd-sync-server:dev .` 构建本地镜像，`deploy` 下 `ATOMD_VERSION=dev docker compose up -d` 起一套（换个 `ATOMD_PORT` 和项目名就不会和别的冲突），App 里选「自己的服务器」。
 
-`cargo test` 在临时文件夹里的 SQLite 上跑一遍所有接口（登录码、库、Head、文件、加设备、续期、撤销），不需要数据库服务。PostgreSQL 的集成测试需要本机 PostgreSQL 工具。下面用当前用户在空的临时目录运行，只开 Unix socket；测试在随机 schema 里跑迁移、约束和接口测试，成功后删掉该 schema。
+`cargo test` 在临时文件夹里的 SQLite 上跑一遍所有接口（登录码、库、Head、文件传输、加设备、续期、撤销），文件传输分别跑本机硬盘和回环模拟的 S3，不需要数据库服务。PostgreSQL 的集成测试需要本机 PostgreSQL 工具。下面用当前用户在空的临时目录运行，只开 Unix socket；测试在随机 schema 里跑迁移、约束和接口测试，成功后删掉该 schema。
 
 ```sh
 (
@@ -91,20 +97,25 @@ SQLite 只开一个连接，事务排队执行，所以不需要行锁；事务�
 
 退出登录、续期和撤销设备在提交的事务里发 PostgreSQL 通知（`pg_notify`，频道 `atomd_session_ended`）；每个实例用一条单独的连接监听，该设备的 WebSocket 立即复核并断开，多个实例共用一个库时也一样。监听连接断开重连后，所有 WebSocket 各复核一次。另外每 30 秒复查一次，发现过期的访问令牌。
 
-## 对象传输
+## 文件传输
 
-`PUT /v1/vaults/{id}/objects/{key}` 上传 1 字节至 8 MiB 的二进制密文；`GET` 同一路径下载。`key` 是原始键的无填充 base64url，仅允许 `objects/xx/<62 hex>`、`packs/<32 hex>` 及对应 `.idx`，均为小写。首写 201，同键同长度重试 204（保留首次内容，不保证密文相等），长度冲突 409，额度不足 507，设备撤销 401，非成员 404。客户端仍须解密并验证对象 ID。
+文件（密文对象和 pack）的字节不经过本服务转发：服务只发短期地址，设备直接把文件传到存储、从存储取。只有这一条路，小文件也一样。完整的请求和返回见 [protocol-v1.md](protocol-v1.md)「文件传输」。
 
-`GET /v1/vaults/{id}/entries?prefix=packs/` 列出已提交的物理对象，也支持 `objects/` 或 `objects/xx/`。每页最多 100 条，使用返回的非空 `nextCursor` 作为下一页的 `cursor`。目前不含 Head 和小记录。
+1. `POST /v1/vaults/{id}/objects/prepare`，一批最多 512 个 `{key,size}`：已有的回 `existing`；要传的回上传地址（`url`、`method`、`headers`、`expiresAt`）并预占额度；同键不同大小 409，额度不足 507。
+2. 设备向地址发 PUT，只带给它的请求头，不带登录凭证。
+3. `POST …/objects/complete`：服务核对存储里的实际大小，转为 ready，预占转为已用。重复完成无害。
+4. `POST …/objects/download` 换下载地址，设备直接 GET。
 
-客户端仍使用同一套 PUT/GET，不接触后端凭证。服务端生成随机 `upload_id`，不把客户端逻辑键、文件名或用户 ID 作为物理路径。
+地址默认 15 分钟有效（`ATOMD_GRANT_SECONDS` 可改），预占是它的两倍。后台每分钟（或更短）释放过期的预占，并删掉传了但没完成的文件。
 
-- 磁盘：在 `ATOMD_DATA`（测试时 `$ATOMD_TEST_SOCKET/atomd-test-objects/`）创建独占文件并同步落盘。
-- 兼容 S3 的对象存储：设了 `ATOMD_S3_ENDPOINT` 时启用，另需 `ATOMD_S3_BUCKET`、`ATOMD_S3_ACCESS_KEY`、`ATOMD_S3_SECRET_KEY`，可选 `ATOMD_S3_REGION`（默认从 AWS 地址推断，否则 `us-east-1`）、`ATOMD_S3_PREFIX`、`ATOMD_S3_PATH_STYLE`。对象名是 `<前缀>/<upload_id>`。请求用 AWS Signature V4 签名（含正文 SHA-256），不跟随重定向。每次上传的 ID 都是新随机数，不会覆盖已有对象，所以不用条件写入（不是所有兼容服务都支持）。启动时写入并读回 `<前缀>/atomd-check`，失败即退出并说明原因（地址不通、签名不对、桶不存在等）。更换后端不会自动迁移旧对象。
-- 上传先锁计费账号，回收该账号已过期的预占并为新对象预占两分钟。事务提交后才写存储并核对长度；再开短事务复核权限、配额、预占期限和上传 ID，将 pending 转为 ready，预占转为已用。只有 ready 能被读取和列出。相同键并发上传短暂等待，仍在进行时返回 503，允许稍后重试。
-- 存储失败时只释放本次待完成的预占。进程中断后的过期预占在同账号后续写入时回收。提交结果不明或物理对象无人引用时不自动删除；后台对账、孤立对象回收和真实云端验证仍待完成。
+`GET /v1/vaults/{id}/entries?prefix=packs/` 列出已提交的文件，也支持 `objects/` 或 `objects/xx/`。每页最多 100 条，使用返回的非空 `nextCursor` 作为下一页的 `cursor`。不含 Head 和小记录。
 
-签名用 AWS 文档里的样例校验；集成测试用回环模拟服务核对请求，另用 SeaweedFS 跑过完整的双设备同步。不支持直传（设备不直接连对象存储）。
+文件在存储里的名字是服务生成的随机 `upload_id`，不用逻辑键、文件名或用户 ID。地址背后：
+
+- 本机硬盘（`ATOMD_DATA`；测试时 `$ATOMD_TEST_SOCKET/atomd-test-objects/`）：地址指回本服务的 `/v1/blobs/{令牌}`。令牌用进程启动时生成的随机密钥签名，绑定上传 ID、读或写、大小和到期时间；所以重启服务会让发出去的地址失效，设备会重新要。写入先写临时文件、落盘，再以不覆盖的方式改成正式名字。
+- 兼容 S3 的存储桶（`ATOMD_S3_ENDPOINT` 等，见 [SELF-HOSTING.md](SELF-HOSTING.md)）：地址是 AWS Signature V4 预签名 URL，签入 `content-length`，并尽量要求桶不覆盖已有对象（`If-None-Match: *`，阿里云 OSS 用 `x-oss-forbid-overwrite`）。本服务连桶的地址和设备用的地址可以不同（OSS 内网 / 外网）。启动时写入并读回 `<前缀>/atomd-check`，失败即退出并说明原因；再试一次不覆盖写入，桶不支持时在日志里提醒。桶开了版本控制时，`complete` 记下对象的版本号（`storage_objects.version_id`），之后的下载地址都带 `versionId`，覆盖写入不会改变设备下载到的内容。
+
+签名用 AWS 文档里的样例（含预签名 GET 的样例）校验；集成测试用回环模拟的 S3 核对每个请求的签名和条件写入。更换后端不会自动迁移旧文件。
 
 ## 撤销安装实例与退出登录
 
@@ -128,7 +139,7 @@ SQLite 只开一个连接，事务排队执行，所以不需要行锁；事务�
 {"type":"vault.changed","vaultId":"9fc5886b-242a-41a0-a63e-69b28a902b50","revision":"1842"}
 ```
 
-服务端按账号分发，推送前复核设备、账号及成员资格。连接建立后立即发 Ping，此后每 25 秒复核身份并检查 Pong。每账号缓冲 128 条，接收端落后超过缓冲范围、写超时或身份失效会断开。库的变更提示只在本进程内分发：没有历史回放、跨进程消息总线或跨区域推送，所以目前只支持单实例。客户端须在连接后重新读取 HTTP 状态；不能假定消息必达或有序。
+服务端按账号分发，推送前复核设备、账号及成员资格。连接建立后立即发 Ping，此后每 25 秒复核身份并检查 Pong。客户端也每 25 秒发 Ping，60 秒内既没收到 Ping 也没收到 Pong 就重连，所以不主动发 Ping 的服务端（Cloudflare 版）也能保持连接。每账号缓冲 128 条，接收端落后超过缓冲范围、写超时或身份失效会断开。库的变更提示只在本进程内分发：没有历史回放、跨进程消息总线或跨区域推送，所以目前只支持单实例。客户端须在连接后重新读取 HTTP 状态；不能假定消息必达或有序。
 
 ## 后台唤醒（Apple 推送）
 

@@ -179,6 +179,7 @@ args! {
     Vec<u8> => |v| Arg::Bytes(Some(v));
     &str => |v| Arg::Text(Some(v.to_owned()));
     String => |v| Arg::Text(Some(v));
+    Option<String> => |v| Arg::Text(v);
     &String => |v| Arg::Text(Some(v.clone()));
 }
 

@@ -22,6 +22,29 @@ jobs:
       # ignored here (they need a local socket-only server, see README).
       - run: cargo test --locked
 
+  # The Cloudflare Workers port: the same contract suite against a local
+  # `wrangler dev` and against this Rust server, so the two can't drift.
+  worker:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: cloudflare
+    env:
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: cloudflare/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: npm ci
+      - run: npm run check
+      - run: npm test
+      - run: npm run test:rust
+
   image:
     runs-on: ubuntu-latest
     steps:
