@@ -7,6 +7,7 @@ mod migrate;
 mod objects;
 mod oidc;
 mod pairings;
+mod push;
 mod storage;
 mod usage;
 mod vaults;
@@ -27,6 +28,8 @@ use uuid::Uuid;
 #[derive(Clone)]
 struct App {
     events: events::Hub,
+    /// Wakes sleeping apps when a vault changes; `None`: no push key.
+    push: Option<push::Push>,
     db: Db,
     storage: storage::Storage,
     auth: Arc<auth::Auth>,
@@ -209,6 +212,7 @@ async fn info(State(app): State<App>) -> axum::Json<serde_json::Value> {
         "service": "atomd-sync",
         "version": env!("CARGO_PKG_VERSION"),
         "signIn": sign_in,
+        "push": if app.push.is_some() { vec!["apns"] } else { vec![] },
     }))
 }
 
@@ -226,6 +230,7 @@ fn router(app: App) -> Router {
         .route("/v1/session/refresh", post(auth::refresh))
         .route("/v1/devices", get(devices::list))
         .route("/v1/devices/{id}", delete(devices::revoke))
+        .route("/v1/push", put(push::register).delete(push::unregister))
         .route("/v1/storage", get(usage::get))
         .route("/v1/events", get(events::subscribe))
         .route("/v1/vaults", get(vaults::list).post(vaults::create))
@@ -293,6 +298,9 @@ ENVIRONMENT
     ATOMD_QUOTA          bytes each new account may store (default: no limit)
     ATOMD_SIGN_IN        code (default) or dino
       dino: ATOMD_DINO_ISSUER, ATOMD_DINO_CLIENT, ATOMD_PUBLIC_URL, ATOMD_NEW_ACCOUNT_QUOTA
+    ATOMD_APNS_KEY       the .p8 key that wakes the app on iPhones and iPads when a vault
+                         changes (only its publisher has one); with ATOMD_APNS_KEY_ID,
+                         ATOMD_APNS_TEAM_ID, ATOMD_APNS_TOPIC (the app's bundle ID)
 ";
 
 fn bytes(var: &str) -> std::result::Result<Option<i64>, Box<dyn std::error::Error>> {
@@ -417,8 +425,14 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             );
         }
         let storage = database.storage().await?;
+        let push = push::Apns::from_env()?
+            .map(|apns| push::Push::start(db.clone(), push::Gateway::Apns(Box::new(apns))));
+        if push.is_some() {
+            eprintln!("Waking apps through Apple's push service.");
+        }
         routes = routes.merge(router(App {
             events: events::Hub::default(),
+            push,
             storage,
             db,
             auth: Arc::new(auth),

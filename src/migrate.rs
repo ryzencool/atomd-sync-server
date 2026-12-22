@@ -21,9 +21,13 @@ const POSTGRES: &[(i32, &str)] = &[
         include_str!("../migrations/postgres/0005_self_hosting.sql"),
     ),
     (6, include_str!("../migrations/postgres/0006_code_vault.sql")),
+    (7, include_str!("../migrations/postgres/0007_push.sql")),
 ];
 
-const SQLITE: &[(i32, &str)] = &[(1, include_str!("../migrations/sqlite/0001_schema.sql"))];
+const SQLITE: &[(i32, &str)] = &[
+    (1, include_str!("../migrations/sqlite/0001_schema.sql")),
+    (2, include_str!("../migrations/sqlite/0002_push.sql")),
+];
 
 /// Any number fits in a lock key: "atomd" in ASCII.
 const LOCK: i64 = 0x0061_746f_6d64;

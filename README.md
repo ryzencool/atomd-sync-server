@@ -130,6 +130,16 @@ SQLite 只开一个连接，事务排队执行，所以不需要行锁；事务�
 
 服务端按账号分发，推送前复核设备、账号及成员资格。连接建立后立即发 Ping，此后每 25 秒复核身份并检查 Pong。每账号缓冲 128 条，接收端落后超过缓冲范围、写超时或身份失效会断开。库的变更提示只在本进程内分发：没有历史回放、跨进程消息总线或跨区域推送，所以目前只支持单实例。客户端须在连接后重新读取 HTTP 状态；不能假定消息必达或有序。
 
+## 后台唤醒（Apple 推送）
+
+App 被系统挂起或没在运行时，WebSocket 收不到变动。设了 `ATOMD_APNS_KEY`（Apple 开发者后台建的 `.p8` 推送密钥的路径）和 `ATOMD_APNS_KEY_ID`、`ATOMD_APNS_TEAM_ID`、`ATOMD_APNS_TOPIC`（App 的 Bundle ID）时，库有变动就通过 Apple 推送服务给其他 iPhone/iPad 发静默推送，App 在后台被唤醒，同步一轮。推送只能发给密钥所属开发者的 App，所以只有官方服务能唤醒官方 App；自己部署的服务器不设这些，设备打开 App 时照常同步。
+
+- `PUT /v1/push`，正文 `{"service":"apns","token":"<十六进制设备令牌>","environment":"production"|"sandbox"}`，登记本安装实例的令牌，204；同一令牌原先属于别的安装实例（重装、重新登录）时先删掉那条。没开推送的服务器回 404。`DELETE /v1/push` 取消。退出登录和撤销设备时一并删掉。
+- 推送只带变动的库 ID（服务端的 UUID），不带内容和文件名：`{"aps":{"content-available":1},"vaults":["…"]}`，`apns-push-type: background`，优先级 5，一小时后过期。
+- 变动后等 2 秒合并后面的变动，同一设备至少隔 60 秒推一次（Apple 每小时只给 App 少量后台唤醒），发起变动的安装实例不推。
+- Apple 回 410 或 `BadDeviceToken` 时删掉该令牌；提供方令牌（ES256 JWT）每 40 分钟换一次，过期时重签重试一次。
+- 推送在进程内排队，不落库：进程重启时还没发出的推送丢掉，设备下次打开时照常同步。
+
 ## 只读容量对账
 
 `reports/storage-drift.sql` 是供维护者在独立同步测试库的只读事务中手动运行的单条查询，不接入服务启动、定时任务或用户 API。它按 Vault 的计费账号汇总对象索引，以 `ready/deleting` 核对已用，以全部 `pending` 核对预占。结果仅列账面偏差或存在到期预占的账号。`expired_reserved` 已包含在 `indexed_reserved`，不要重复相加。

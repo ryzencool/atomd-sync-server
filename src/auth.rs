@@ -601,6 +601,7 @@ pub(super) async fn logout(State(app): State<App>, uri: Uri, headers: HeaderMap)
         .await
         .map_err(unavailable)?;
         let device = deleted.ok_or(S::UNAUTHORIZED)?;
+        crate::push::drop_device(&mut tx, device).await?;
         notify_ended(&mut tx, device).await?;
         tx.commit().await.map_err(unavailable)?;
         app.auth.ended(device);

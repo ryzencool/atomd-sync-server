@@ -26,6 +26,9 @@ fn sync_id(raw: &str) -> Result<[u8; 16]> {
 
 struct Write {
     events: crate::events::Hub,
+    push: Option<crate::push::Push>,
+    /// The installation writing.
+    device: Uuid,
     tx: Tx,
     vault: Uuid,
     user: Uuid,
@@ -67,6 +70,8 @@ impl Write {
         }
         Ok(Self {
             events: app.events.clone(),
+            push: app.push.clone(),
+            device,
             tx,
             vault,
             user,
@@ -94,8 +99,11 @@ impl Write {
             Vec::new()
         };
         self.tx.commit().await.map_err(unavailable)?;
-        for user in members {
-            self.events.notify(user, self.vault, self.revision);
+        for user in &members {
+            self.events.notify(*user, self.vault, self.revision);
+        }
+        if let Some(push) = self.push.as_ref().filter(|_| !members.is_empty()) {
+            push.changed(self.vault, self.device);
         }
         Ok(Json(
             json!({"revision":self.revision.to_string(),"version":version.to_string()}),

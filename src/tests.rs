@@ -40,6 +40,7 @@ async fn call(app: &Router, path: &str, token: &str, data: Option<Value>) -> (u1
 async fn reject_unknown_token_without_db() {
     let app = router(App {
         events: events::Hub::default(),
+        push: None,
         db: Db::Pg(
             PgPoolOptions::new().connect_lazy_with(connect_options(Path::new("/nonexistent"))),
         ),
@@ -75,7 +76,7 @@ async fn isolated_vaults() {
         .connect_with(options.options([("search_path", schema.as_str())]))
         .await
         .unwrap();
-    assert_eq!(migrate::run(&Db::Pg(db.clone())).await.unwrap(), 6);
+    assert_eq!(migrate::run(&Db::Pg(db.clone())).await.unwrap(), 7);
     assert_eq!(
         migrate::run(&Db::Pg(db.clone())).await.unwrap(),
         0,
@@ -116,6 +117,7 @@ async fn isolated_vaults() {
     let events = events::Hub::default();
     let app = router(App {
         events: events.clone(),
+        push: None,
         db: Db::Pg(db.clone()),
         storage: storage::Storage::Disk(root.clone()),
         auth: Arc::new(auth::Auth::fixed(tokens)),
@@ -337,6 +339,7 @@ async fn put(app: &Router, path: &str, token: &str, bytes: Vec<u8>) -> u16 {
 async fn local_body_limits() {
     let app = router(App {
         events: events::Hub::default(),
+        push: None,
         db: Db::Pg(
             PgPoolOptions::new().connect_lazy_with(connect_options(Path::new("/nonexistent"))),
         ),
@@ -652,6 +655,7 @@ async fn session_router(db: &PgPool, root: &Path, grants: &Value) -> Router {
         db,
         storage: storage::Storage::Disk(root.to_owned()),
         events: events::Hub::default(),
+        push: None,
         auth: Arc::new(auth),
     })
 }
@@ -895,6 +899,7 @@ async fn check_s3(db: &PgPool, vault: &str, device: Uuid) {
     let task = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
     let app = router(App {
         events: events::Hub::default(),
+        push: None,
         db: Db::Pg(db.clone()),
         storage: storage::Storage::s3_unchecked(storage::S3Config {
             endpoint: format!("http://127.0.0.1:{port}"),
@@ -1073,6 +1078,7 @@ async fn check_device_revocation(db: &PgPool, root: &Path, outsider: Uuid) {
         db: Db::Pg(db.clone()),
         storage: storage::Storage::Disk(root.to_owned()),
         events: events::Hub::default(),
+        push: None,
         auth: Arc::new(auth::Auth::fixed(vec![("old".to_owned(), ids[1])])),
     });
     assert_eq!(call(&restarted, "/v1/session", "old", None).await.0, 401);

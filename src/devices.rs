@@ -106,6 +106,7 @@ pub(super) async fn revoke(
         .execute(&mut tx)
         .await
         .map_err(unavailable)?;
+    crate::push::drop_device(&mut tx, target).await?;
     crate::auth::notify_ended(&mut tx, target).await?;
     tx.commit().await.map_err(unavailable)?;
     // Also run on an idempotent retry if the first response was lost.

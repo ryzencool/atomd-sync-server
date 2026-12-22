@@ -59,13 +59,14 @@ async fn sqlite_server() {
     let dir = scratch();
     let url = format!("sqlite://{}", dir.join("sync.db").display());
     let db = Db::Lite(db::open_sqlite(&url).await.unwrap());
-    assert_eq!(migrate::run(&db).await.unwrap(), 1);
+    assert_eq!(migrate::run(&db).await.unwrap(), 2);
     assert_eq!(migrate::run(&db).await.unwrap(), 0, "applied once");
     let files = dir.join("files");
     std::fs::create_dir_all(&files).unwrap();
     let first = auth::first_code(&db).await.unwrap().unwrap();
     let app = router(App {
         events: events::Hub::default(),
+        push: None,
         db: db.clone(),
         storage: storage::Storage::Disk(files.clone()),
         auth: Arc::new(auth::Auth::codes(auth::Codes {
@@ -526,4 +527,121 @@ async fn sqlite_refuses_a_foreign_file() {
     assert!(error.to_string().contains("other tables"));
     pool.close().await;
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A change wakes the account's other devices that gave a push token, in
+/// one push for the changes of the next moments, never the one writing;
+/// a device signed out is woken no more.
+#[tokio::test]
+async fn sqlite_push() {
+    let dir = scratch();
+    let url = format!("sqlite://{}", dir.join("sync.db").display());
+    let db = Db::Lite(db::open_sqlite(&url).await.unwrap());
+    migrate::run(&db).await.unwrap();
+    let files = dir.join("files");
+    std::fs::create_dir_all(&files).unwrap();
+    let first = auth::first_code(&db).await.unwrap().unwrap();
+    let (tx, mut pushed) = tokio::sync::mpsc::unbounded_channel();
+    let app = router(App {
+        events: events::Hub::default(),
+        push: Some(push::Push::start(db.clone(), push::Gateway::Record(tx))),
+        db: db.clone(),
+        storage: storage::Storage::Disk(files),
+        auth: Arc::new(auth::Auth::codes(auth::Codes { quota: None })),
+    });
+    assert_eq!(
+        parse(&call(&app, "/v1/info", "", None).await.1)["push"],
+        json!(["apns"])
+    );
+    let (laptop, _) = sign_in(&app, &first).await;
+    let made = parse(
+        &call(&app, "/v1/session/codes", &laptop, Some(json!({})))
+            .await
+            .1,
+    );
+    let (phone, _) = sign_in(&app, made["code"].as_str().unwrap()).await;
+    let phone_id: Uuid = parse(&call(&app, "/v1/session", &phone, None).await.1)["deviceId"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let token = |t: &str, env: &str| json!({"service":"apns","token":t,"environment":env});
+    for bad in [
+        token("zz", "sandbox"),
+        token("", "sandbox"),
+        token("ab", "staging"),
+        json!({"service":"fcm","token":"ab","environment":"sandbox"}),
+    ] {
+        assert_eq!(
+            json_put(&app, "/v1/push", &phone, &bad).await.0,
+            400,
+            "{bad}"
+        );
+    }
+    let mine = token(&"ab".repeat(32), "sandbox");
+    assert_eq!(json_put(&app, "/v1/push", &phone, &mine).await.0, 204);
+    assert_eq!(
+        json_put(&app, "/v1/push", &phone, &mine).await.0,
+        204,
+        "again"
+    );
+    let laptops = token(&"cd".repeat(32), "production");
+    assert_eq!(json_put(&app, "/v1/push", &laptop, &laptops).await.0, 204);
+
+    let (status, body) = call(&app, "/v1/vaults", &laptop, Some(payload(&"01".repeat(16)))).await;
+    assert_eq!(status, 201);
+    let id = parse(&body)["id"].as_str().unwrap().to_owned();
+    assert_eq!(register(&app, &id, &laptop, 1).await.0, 200);
+    let head = format!("/v1/vaults/{id}/heads/{:032x}", 1);
+    let publication = json!({"expectedVersion":"0","keyEpoch":1,"operationId":Uuid::from_u128(7),"head":STANDARD.encode(b"head")});
+    assert_eq!(json_put(&app, &head, &laptop, &publication).await.0, 200);
+    // The two changes, one push, to the phone only.
+    let (to, body) = tokio::time::timeout(Duration::from_secs(5), pushed.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        format!("{to:?}"),
+        format!(
+            "Recipient {{ device: {phone_id}, token: {:?}, sandbox: true }}",
+            vec![0xabu8; 32]
+        )
+    );
+    assert_eq!(
+        body,
+        json!({"aps":{"content-available":1},"vaults":[id.as_str()]})
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), pushed.recv())
+            .await
+            .is_err(),
+        "nothing more"
+    );
+
+    // Signed out: its token goes with it.
+    assert_eq!(
+        send(&app, "DELETE", "/v1/session", &phone, Vec::new())
+            .await
+            .0,
+        204
+    );
+    let Db::Lite(pool) = &db else { unreachable!() };
+    let left: Vec<Uuid> = sqlx::query_scalar("SELECT device_id FROM push_tokens")
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    assert_eq!(left.len(), 1, "the laptop's");
+    assert_ne!(left[0], phone_id);
+    assert_eq!(
+        send(&app, "DELETE", "/v1/push", &laptop, Vec::new())
+            .await
+            .0,
+        204
+    );
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM push_tokens")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
