@@ -31,7 +31,7 @@ pub(super) enum Storage {
     /// Files in a folder of this machine (`ATOMD_DATA`).
     Disk(Arc<Disk>),
     /// An S3-compatible bucket (`ATOMD_S3_*`).
-    S3(s3::S3),
+    S3(Arc<s3::S3>),
 }
 
 /// What is stored for an upload.
@@ -63,12 +63,12 @@ impl Storage {
     pub async fn s3(cfg: S3Config) -> std::result::Result<Self, String> {
         let s3 = s3::S3::new(cfg)?;
         s3.check().await?;
-        Ok(Self::S3(s3))
+        Ok(Self::S3(Arc::new(s3)))
     }
     /// Without the check: tests whose mock is not up yet.
     #[cfg(test)]
     pub fn s3_unchecked(cfg: S3Config) -> Self {
-        Self::S3(s3::S3::new(cfg).unwrap())
+        Self::S3(Arc::new(s3::S3::new(cfg).unwrap()))
     }
 
     /// Where to PUT the upload `id` of `size` bytes, until `until`.
