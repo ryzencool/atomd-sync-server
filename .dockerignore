@@ -1,0 +1,5 @@
+target
+deploy
+reports
+*.md
+.github

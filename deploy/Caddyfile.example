@@ -1,0 +1,6 @@
+# Optional: HTTPS with an automatic certificate, for a server reached over the
+# internet. Point the domain's DNS at this machine, open ports 80 and 443,
+# set ATOMD_BIND=127.0.0.1 in .env, then run Caddy with this file.
+sync.example.com {
+	reverse_proxy 127.0.0.1:8787
+}
