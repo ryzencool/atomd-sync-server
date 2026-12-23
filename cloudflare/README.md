@@ -7,6 +7,8 @@
 - 实时变动提示走 WebSocket，连接挂在这个 Durable Object 上（休眠 API，空闲时不计时长）。
 - 许可证同上一级：AGPL-3.0-only。
 
+App 连它同步和连自己的服务器一样，需要 App 里的「自部署同步」（前 30 天免费试用，之后一次买断，或订阅官方云时附带），见[上一级的说明](../README.md#需要什么)。
+
 ## 一键部署
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/ryzencool/atomd-sync-server/tree/main/cloudflare)

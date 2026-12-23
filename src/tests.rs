@@ -77,7 +77,7 @@ async fn isolated_vaults() {
         .connect_with(options.options([("search_path", schema.as_str())]))
         .await
         .unwrap();
-    assert_eq!(migrate::run(&Db::Pg(db.clone())).await.unwrap(), 8);
+    assert_eq!(migrate::run(&Db::Pg(db.clone())).await.unwrap(), 10);
     assert_eq!(
         migrate::run(&Db::Pg(db.clone())).await.unwrap(),
         0,
@@ -320,6 +320,7 @@ async fn isolated_vaults() {
     assert_eq!(call(&app, session, "bob", None).await.0, 200);
     drop((mobile, owner, outsider));
     task.abort();
+    billing::scenario(Db::Pg(db.clone()), &root).await;
     db.close().await;
     std::fs::remove_dir_all(root).unwrap();
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
@@ -1029,5 +1030,6 @@ async fn check_device_revocation(db: &PgPool, root: &Path, outsider: Uuid) {
     task.abort();
 }
 
+mod billing;
 mod sqlite;
 mod transfer;

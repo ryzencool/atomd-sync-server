@@ -1,4 +1,5 @@
 mod auth;
+mod billing;
 mod db;
 mod devices;
 mod events;
@@ -228,7 +229,7 @@ async fn info(State(app): State<App>) -> axum::Json<serde_json::Value> {
 }
 
 fn router(app: App) -> Router {
-    Router::new()
+    let mut routes = Router::new()
         .route("/readyz", get(ready))
         .route("/v1/info", get(info))
         .route("/v1/session", get(session).delete(auth::logout))
@@ -270,7 +271,16 @@ fn router(app: App) -> Router {
         .route("/v1/vaults/{id}/devices/{device}", put(heads::register))
         .route("/v1/vaults/{id}/heads/{device}", put(heads::publish))
         .route("/v1/vaults/{id}/entries", get(objects::entries))
-        .layer(DefaultBodyLimit::max(32768))
+        .layer(DefaultBodyLimit::max(32768));
+    // Only with billing on; no session: the signature is the proof.
+    if app.auth.billing().is_some() {
+        routes = routes.merge(
+            Router::new()
+                .route("/v1/billing/hook", post(billing::hook))
+                .layer(DefaultBodyLimit::max(billing::HOOK_BODY)),
+        );
+    }
+    routes
         // A batch of up to 512 objects: the routes above keep their own limit.
         .route("/v1/vaults/{id}/objects/prepare", post(objects::prepare))
         .route("/v1/vaults/{id}/objects/complete", post(objects::complete))
@@ -320,7 +330,15 @@ ENVIRONMENT
     ATOMD_LISTEN         address to listen on (default 127.0.0.1:8787)
     ATOMD_QUOTA          bytes each new account may store (default: no limit)
     ATOMD_SIGN_IN        code (default) or dino
-      dino: ATOMD_DINO_ISSUER, ATOMD_DINO_CLIENT, ATOMD_PUBLIC_URL, ATOMD_NEW_ACCOUNT_QUOTA
+      dino: ATOMD_DINO_ISSUER, ATOMD_DINO_CLIENT, ATOMD_PUBLIC_URL, and without billing
+        ATOMD_NEW_ACCOUNT_QUOTA (bytes each new account may store; default: none)
+      billing (dino only; storage comes only from Dino ID entitlements; all four or none):
+        ATOMD_DINO_PRODUCT (the product's ID in Dino ID), ATOMD_DINO_BILLING_HOOK_SECRET
+        (the hook's secret; the hook is POST /v1/billing/hook), ATOMD_DINO_BILLING_CLIENT and
+        ATOMD_DINO_BILLING_CLIENT_SECRET (a confidential client of the product, for the
+        changes feed and to ask about new accounts); ATOMD_DINO_SYNC_ENTITLEMENT (default
+        sync), ATOMD_BILLING_GRACE_DAYS (writable this long after the entitlement ends;
+        default 7)
     ATOMD_APNS_KEY       the .p8 key that wakes the app on iPhones and iPads when a vault
                          changes (only its publisher has one); with ATOMD_APNS_KEY_ID,
                          ATOMD_APNS_TEAM_ID, ATOMD_APNS_TOPIC (the app's bundle ID)
@@ -365,23 +383,41 @@ fn auth_from_env() -> std::result::Result<auth::Auth, Box<dyn std::error::Error>
     let tokens = env::var("ATOMD_TEST_TOKENS").ok();
     let grants = env::var("ATOMD_TEST_GRANTS").ok();
     if tokens.is_some() || grants.is_some() {
+        billing::from_env(None)?;
         return Ok(auth::Auth::configured(tokens, grants, None)?);
     }
     match env::var("ATOMD_SIGN_IN").as_deref() {
         Ok("dino") => {
             let issuer = env::var("ATOMD_DINO_ISSUER").map_err(|_| "set ATOMD_DINO_ISSUER")?;
+            // With billing, storage comes only from Dino ID.
+            let quota = match billing::from_env(Some(&issuer))? {
+                Some(_)
+                    if env::var("ATOMD_NEW_ACCOUNT_QUOTA").is_ok_and(|v| !v.trim().is_empty()) =>
+                {
+                    return Err(
+                        "ATOMD_NEW_ACCOUNT_QUOTA: with billing on, storage comes only \
+                        from Dino ID entitlements; unset it"
+                            .into(),
+                    );
+                }
+                Some(billing) => auth::Quota::Billing(Arc::new(billing)),
+                None => auth::Quota::Fixed(bytes("ATOMD_NEW_ACCOUNT_QUOTA")?),
+            };
             // This service's own resource URI is the access token's audience.
             let audience =
                 env::var("ATOMD_PUBLIC_URL").unwrap_or_else(|_| "http://127.0.0.1:8787".into());
-            let client = env::var("ATOMD_DINO_CLIENT").unwrap_or_else(|_| "atomd-local".into());
+            let client = env::var("ATOMD_DINO_CLIENT").unwrap_or_else(|_| "atomd-app".into());
             Ok(auth::Auth::dino(auth::Dino {
                 issuer: oidc::Issuer::new(issuer, audience, client)?,
-                quota: bytes("ATOMD_NEW_ACCOUNT_QUOTA")?,
+                quota,
             }))
         }
-        Ok("code") | Err(_) => Ok(auth::Auth::codes(auth::Codes {
-            quota: bytes("ATOMD_QUOTA")?,
-        })),
+        Ok("code") | Err(_) => {
+            billing::from_env(None)?;
+            Ok(auth::Auth::codes(auth::Codes {
+                quota: bytes("ATOMD_QUOTA")?,
+            }))
+        }
         Ok(other) => Err(format!("ATOMD_SIGN_IN: code or dino, not {other}").into()),
     }
 }
@@ -474,6 +510,15 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             .map(|apns| push::Push::start(db.clone(), push::Gateway::Apns(Box::new(apns))));
         if push.is_some() {
             eprintln!("Waking apps through Apple's push service.");
+        }
+        if let Some(billing) = auth.billing() {
+            eprintln!(
+                "Storage follows the Dino ID entitlements of {}: changes come to \
+                 POST /v1/billing/hook, the feed is read every 10 minutes, and new \
+                 accounts are asked about.",
+                billing.product()
+            );
+            billing::reconcile(billing.clone(), db.clone());
         }
         let app = App {
             events: events::Hub::default(),

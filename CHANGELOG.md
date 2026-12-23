@@ -1,6 +1,39 @@
 # 更新记录
 
-## 0.2.0
+每个版本分两部分：**自部署**是自己部署的人要看的；**官方服务**是只在官方 atomd Sync 里开启的功能（见 [docs/OFFICIAL.md](docs/OFFICIAL.md)），自部署不设相关变量就不受影响。
+
+## 0.4.0
+
+0.1.0 之后第一个发布的镜像，包含 0.2.0、0.3.0 的改动。
+
+**自部署**
+
+- **接口和 0.1.0 不兼容**：文件改成设备直接传到存储（0.2.0）。现在的 atomd App 按这个版本工作，连不上 0.1.0 的服务器。从 0.1.0 升级时数据库自动迁移，已存的文件不用动。
+- 文件可以存到任何兼容 S3 的对象存储，设备直接上传下载，文件不经过服务器；新变量 `ATOMD_S3_PUBLIC_ENDPOINT`、`ATOMD_S3_NO_OVERWRITE`、`ATOMD_GRANT_SECONDS`，见 [SELF-HOSTING.md](SELF-HOSTING.md#用对象存储存文件)。
+- 存储桶开了版本控制时，下载锁定上传时的版本，覆盖不了已存的文件。
+- 传了一半的文件和过期的预占自动回收。
+- 新增 Cloudflare Workers 版（[cloudflare/](cloudflare/README.md)），不用自己的机器。
+- 0.3.0、0.4.0 本身只改了官方服务的部分（数据库多几张表和列，启动时自动迁移），自部署的行为不变。
+
+**官方服务**
+
+- 开启收费时存储只来自 Dino ID：去掉这个模式下的 `ATOMD_NEW_ACCOUNT_QUOTA`（再设就拒绝启动，要先从配置里删掉）。不开收费的 Dino ID 登录（本机开发）照旧用它。
+- 第一次见到账号时问 Dino ID：登录时如果还没有这个账号的权益快照，就查 `/api/products/{产品}/entitlements/{sub}`（用收费的机密客户端），Dino ID 先发免费额度再回完整快照；最多等 5 秒，问不到时账号先只读，后台每分钟再问。开收费前就有的账号也会问一次。
+- 权益分段（`periods`）：额度取此刻所在那一段的 `storageBytes`，到点自动换下一段（例如付费 50 GB 到期后回到免费 200 MB），后台每分钟检查一次，不等新的推送。
+- 数据库：`billing_snapshots.seq` 允许 0（问过但还没有变动），`storage_accounts` 多一列 `quota_changes_at`（启动时自动迁移）。
+
+## 0.3.0（没有单独发布，随 0.4.0）
+
+**自部署**：没有变化。
+
+**官方服务**
+
+- 按 Dino ID 的权益定额度（官方服务用，自部署不设就不变）：新变量 `ATOMD_DINO_PRODUCT`、`ATOMD_DINO_BILLING_HOOK_SECRET`、`ATOMD_DINO_BILLING_CLIENT`、`ATOMD_DINO_BILLING_CLIENT_SECRET`，可选 `ATOMD_DINO_SYNC_ENTITLEMENT`（默认 `sync`）、`ATOMD_BILLING_GRACE_DAYS`（默认 7）。只设一部分时拒绝启动。
+- 新接口 `POST /v1/billing/hook` 接收 Dino ID 签名的权益快照（只在开启时存在）；后台每 10 分钟拉一次对账接口补上漏掉的推送。
+- 有同步权益时额度取 `storageBytes`，到期后再宽限几天可写；没有时立即只读，数据保留，照常能读和下载。先付款后登录的，第一次登录时生效。
+- 数据库多两张表 `billing_snapshots`、`billing_feed`（启动时自动迁移）。
+
+## 0.2.0（没有单独发布，随 0.4.0）
 
 **不兼容 0.1.0 的客户端接口**：文件不再经过服务转发。需要搭配支持「直传」的 atomd App；之前发布的 App 都还没有「自己的服务器」，不受影响。从 0.1.0 升级时数据库自动迁移，已存的文件不用动。
 
@@ -9,6 +42,9 @@
 - 存储桶开了版本控制时，上传确认会记下文件的版本号，之后的下载地址都锁定这个版本：即使文件被覆盖，设备下载到的仍是原来的内容。数据库多一列 `storage_objects.version_id`，启动时自动迁移。建议开版本控制，并让旧版本保留 30 天，见 SELF-HOSTING.md。
 - 后台回收：过期的预占按时释放，传了但没完成的文件自动删掉（以前要等同一账号下次上传才回收）。
 - Cloudflare Workers 版（`cloudflare/`）：同一套协议跑在 Durable Object + R2 上，一键部署到自己的 Cloudflare 账号，第一个登录码在 Workers 日志里。没有推送和 `invite`。同一套契约测试跑两边。
+
+**官方服务**
+
 - 后台唤醒：设了 Apple 推送密钥（`ATOMD_APNS_*`）时，库有变动就给其他 iPhone/iPad 发静默推送，App 在后台同步。新接口 `PUT/DELETE /v1/push`，`/v1/info` 多了 `push`。数据库多一张 `push_tokens` 表（启动时自动迁移）。
 
 ## 0.1.0

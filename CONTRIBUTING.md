@@ -3,7 +3,7 @@
 欢迎提 issue 和 pull request。
 
 - **问题和建议**：先搜一下已有的 issue；报 bug 时附上服务端版本（`atomd-sync-server --version`）、数据库（SQLite 或 PostgreSQL）、文件存在哪（本机或哪家对象存储），以及 `docker compose logs sync` 里相关的几行（去掉密钥和地址）。
-- **代码**：提交前跑 `cargo clippy --all-targets -- -D warnings` 和 `cargo test`；改到 PostgreSQL 的部分时，按 README 里的方法跑一遍 PostgreSQL 测试。改了接口就同时改 [protocol-v1.md](protocol-v1.md)。
+- **代码**：提交前跑 `cargo clippy --all-targets -- -D warnings` 和 `cargo test`；改到 PostgreSQL 的部分时，按 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#测试) 里的方法跑一遍 PostgreSQL 测试。改了接口就同时改 [protocol-v1.md](protocol-v1.md)。
 - **数据库**：每条语句按 PostgreSQL 的 SQL 写，SQLite 的写法由 `src/db.rs` 改写；表结构的改动两边各加一个迁移（`migrations/postgres/`、`migrations/sqlite/`），已发布的迁移不再修改。
 
 ## 开发者原创声明（DCO）

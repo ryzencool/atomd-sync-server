@@ -8,6 +8,7 @@
 - 设备要能访问到它：
   - **只在家里或通过 Tailscale 用**：直接用 `http://` 就行，例如 `http://192.168.1.20:8787`、`http://nas.local:8787`、`http://100.x.y.z:8787`。
   - **从公网访问**：必须是 `https://`。App 会拒绝公网上的 `http://` 地址，因为登录凭证会经过它。见下面的「HTTPS」。
+- App 里的「自部署同步」：atomd 连自己的服务器同步需要它。前 30 天免费试用，之后在 App 的 **设置 › 同步 › 方案** 里一次买断；订阅任意一档官方云也包含它。到期只暂停同步，设备上的文件不受影响。服务端本身免费。
 
 ## 部署
 
@@ -72,7 +73,7 @@ docker compose exec sync atomd-sync-server invite --days 1
 | 变量 | 说明 |
 | --- | --- |
 | `COMPOSE_FILE` | 用 SQLite 时填 `compose.sqlite.yaml`；用 PostgreSQL 时不填 |
-| `ATOMD_VERSION` | 用哪个版本的服务，默认 `latest`（最新）；想停在某个版本就填它，如 `0.1` |
+| `ATOMD_VERSION` | 用哪个版本的服务，默认 `latest`（最新）；想停在某个版本就填它，如 `0.4` |
 | `POSTGRES_PASSWORD` | PostgreSQL 的密码，用它时必填 |
 | `ATOMD_BIND` | 监听哪个网卡，默认 `0.0.0.0`；前面有反向代理时改成 `127.0.0.1` |
 | `ATOMD_PORT` | 对外端口，默认 `8787` |

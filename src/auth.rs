@@ -118,11 +118,19 @@ pub(super) enum Method {
 }
 
 /// Dino ID sign-in: the issuer's access token provisions the account on first
-/// use. `quota` is the storage a new account starts with until entitlements
-/// come from billing; None leaves new accounts without storage.
+/// use, with storage as `quota` says.
 pub(super) struct Dino {
     pub issuer: crate::oidc::Issuer,
-    pub quota: Option<i64>,
+    pub quota: Quota,
+}
+
+/// Where a Dino ID account's storage comes from.
+pub(super) enum Quota {
+    /// Each new account gets so many bytes (None: no storage of its
+    /// own): Dino ID without billing, as in development.
+    Fixed(Option<i64>),
+    /// Only from the account's entitlements in Dino ID (atomd Sync).
+    Billing(std::sync::Arc<crate::billing::Billing>),
 }
 fn digest(value: &str) -> Key {
     Sha256::digest(value.as_bytes()).into()
@@ -222,6 +230,13 @@ impl Auth {
         Self {
             oidc: Some(dino),
             ..Self::empty()
+        }
+    }
+    /// Storage from Dino ID entitlements, when it is on.
+    pub fn billing(&self) -> Option<&std::sync::Arc<crate::billing::Billing>> {
+        match &self.oidc.as_ref()?.quota {
+            Quota::Billing(billing) => Some(billing),
+            Quota::Fixed(_) => None,
         }
     }
     pub fn method(&self) -> Method {
@@ -434,8 +449,7 @@ pub(super) async fn exchange(
     if let Some(dino) = &app.auth.oidc {
         let input: SignIn = serde_json::from_slice(&body).map_err(|_| S::BAD_REQUEST)?;
         let verified = dino.issuer.verify(&headers).await?;
-        let mut tx = app.db.begin().await.map_err(unavailable)?;
-        let device = provision(&mut tx, dino, &verified.subject, input.device).await?;
+        let (mut tx, device) = signed_in(&app.db, dino, &verified.subject, input.device).await?;
         let result = open_session(&mut tx, device).await?;
         tx.commit().await.map_err(unavailable)?;
         return Ok(result);
@@ -462,8 +476,28 @@ pub(super) async fn exchange(
     Ok(result)
 }
 
+/// `subject` signed in with Dino ID: its device, in the transaction the
+/// session is to be opened in. With billing, Dino ID is first asked about
+/// an account nothing is kept of (outside the transaction: it waits for
+/// the answer five seconds at most).
+pub(super) async fn signed_in(
+    db: &Db,
+    dino: &Dino,
+    subject: &str,
+    previous: Option<Uuid>,
+) -> Result<(Tx, Uuid)> {
+    if let Quota::Billing(billing) = &dino.quota {
+        billing.first_sight(db, subject).await;
+    }
+    let mut tx = db.begin().await.map_err(unavailable)?;
+    let device = provision(&mut tx, dino, subject, previous).await?;
+    Ok((tx, device))
+}
+
 // Account by (issuer, subject); a disabled account cannot sign in. The device
-// lock is held until the session is inserted, as in the grant path.
+// lock is held until the session is inserted, as in the grant path. With
+// billing, a new account gets the entitlements kept for it; the lock on them,
+// taken first, keeps a change arriving meanwhile from missing the account.
 async fn provision(
     tx: &mut Tx,
     dino: &Dino,
@@ -471,8 +505,20 @@ async fn provision(
     previous: Option<Uuid>,
 ) -> Result<Uuid> {
     let issuer = dino.issuer.issuer();
-    sql!("INSERT INTO accounts(issuer,subject) VALUES ($1,$2) ON CONFLICT (issuer,subject) DO NOTHING")
-        .bind(issuer).bind(subject).execute(&mut *tx).await.map_err(unavailable)?;
+    if let Quota::Billing(_) = dino.quota {
+        crate::billing::lock(tx, issuer, subject)
+            .await
+            .map_err(unavailable)?;
+    }
+    let made: Option<Uuid> = sql!(
+        "INSERT INTO accounts(issuer,subject) VALUES ($1,$2)
+        ON CONFLICT (issuer,subject) DO NOTHING RETURNING id"
+    )
+    .bind(issuer)
+    .bind(subject)
+    .scalar_optional(&mut *tx)
+    .await
+    .map_err(unavailable)?;
     let account: Uuid = sql!(
         "SELECT id FROM accounts WHERE issuer=$1 AND subject=$2 AND disabled_at IS NULL FOR SHARE"
     )
@@ -482,9 +528,20 @@ async fn provision(
     .await
     .map_err(unavailable)?
     .ok_or(S::FORBIDDEN)?;
-    if let Some(quota) = dino.quota {
-        sql!("INSERT INTO storage_accounts(account_id,quota_bytes) VALUES ($1,$2) ON CONFLICT DO NOTHING")
-            .bind(account).bind(quota).execute(&mut *tx).await.map_err(unavailable)?;
+    match &dino.quota {
+        Quota::Fixed(Some(quota)) => {
+            sql!("INSERT INTO storage_accounts(account_id,quota_bytes) VALUES ($1,$2) ON CONFLICT DO NOTHING")
+                .bind(account).bind(*quota).execute(&mut *tx).await.map_err(unavailable)?;
+        }
+        Quota::Fixed(None) => {}
+        Quota::Billing(billing) => {
+            if made.is_some() {
+                billing
+                    .first_sign_in(tx, subject, account)
+                    .await
+                    .map_err(unavailable)?;
+            }
+        }
     }
     device_of(tx, account, previous).await
 }

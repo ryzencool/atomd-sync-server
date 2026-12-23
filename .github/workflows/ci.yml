@@ -19,7 +19,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --locked --all-targets -- -D warnings
       # Every endpoint on a throwaway SQLite file; the PostgreSQL ones are
-      # ignored here (they need a local socket-only server, see README).
+      # ignored here (they need a local socket-only server, see docs/DEVELOPMENT.md).
       - run: cargo test --locked
 
   # The Cloudflare Workers port: the same contract suite against a local

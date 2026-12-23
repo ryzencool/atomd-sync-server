@@ -59,7 +59,7 @@ async fn sqlite_server() {
     let dir = scratch();
     let url = format!("sqlite://{}", dir.join("sync.db").display());
     let db = Db::Lite(db::open_sqlite(&url).await.unwrap());
-    assert_eq!(migrate::run(&db).await.unwrap(), 3);
+    assert_eq!(migrate::run(&db).await.unwrap(), 5);
     assert_eq!(migrate::run(&db).await.unwrap(), 0, "applied once");
     let files = dir.join("files");
     std::fs::create_dir_all(&files).unwrap();

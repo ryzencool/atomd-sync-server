@@ -29,6 +29,11 @@ const POSTGRES: &[(i32, &str)] = &[
         8,
         include_str!("../migrations/postgres/0008_object_versions.sql"),
     ),
+    (9, include_str!("../migrations/postgres/0009_billing.sql")),
+    (
+        10,
+        include_str!("../migrations/postgres/0010_billing_periods.sql"),
+    ),
 ];
 
 const SQLITE: &[(i32, &str)] = &[
@@ -37,6 +42,11 @@ const SQLITE: &[(i32, &str)] = &[
     (
         3,
         include_str!("../migrations/sqlite/0003_object_versions.sql"),
+    ),
+    (4, include_str!("../migrations/sqlite/0004_billing.sql")),
+    (
+        5,
+        include_str!("../migrations/sqlite/0005_billing_periods.sql"),
     ),
 ];
 
