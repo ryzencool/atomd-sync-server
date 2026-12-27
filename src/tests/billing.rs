@@ -549,6 +549,25 @@ pub(super) async fn scenario(db: Db, root: &Path) {
         Some((quota, Some(since)))
     );
 
+    // A device signed in adds another by a code, without Dino ID: the same
+    // account's, once, named the vault it is to be added to.
+    let made = json!({"vault": vault});
+    let (status, body) = call(&app, "/v1/session/codes", &owner, Some(made)).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let made: Value = serde_json::from_slice(&body).unwrap();
+    let code = made["code"].as_str().unwrap().replace('-', "");
+    let exchange = "/v1/session/exchange";
+    let (status, body) = call(&app, exchange, &code, Some(json!({}))).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let tablet: Value = serde_json::from_slice(&body).unwrap();
+    let tablet = tablet["accessToken"].as_str().unwrap().to_owned();
+    let at = format!("/v1/session/codes/{}", made["id"].as_str().unwrap());
+    let seen: Value = serde_json::from_slice(&call(&app, &at, &tablet, None).await.1).unwrap();
+    assert_eq!(seen["vault"], vault.as_str());
+    assert_eq!(call(&app, exchange, &code, Some(json!({}))).await.0, 401);
+    let never = "0123456789ABCDEF";
+    assert_eq!(call(&app, exchange, never, Some(json!({}))).await.0, 401);
+
     // Bought again: writable. The lapse arriving late changes nothing.
     let renewed = change(iss, 19, "paid", sync(json!(300_000), Value::Null));
     assert_eq!(push(&app, &renewed).await, 204);

@@ -361,6 +361,7 @@ describe("heads", () => {
       keyEpoch: 1,
       heads: [],
       devices: [{ syncDeviceId: syncDevice(1), record: b64("laptop record") }],
+      removed: [],
       moved: null,
     });
     tag = state.headers.get("etag")!;
@@ -454,6 +455,29 @@ describe("heads", () => {
       expect((await e.event()).revision).toBe("7");
       expect((await e.event()).revision).toBe("8");
     }
+  });
+
+  it("keeps the mark that a device was removed: the first one stands", async () => {
+    const bytes = (text: string) => new TextEncoder().encode(text);
+    // A device that never wrote here: a moved vault brings such marks.
+    const device = syncDevice(0xab);
+    const at = (id: string) => `/v1/vaults/${vault}/devices/${id}/removed`;
+    const put = (id: string, token: string, body: Uint8Array) => call("PUT", at(id), { token, body });
+    const before = (await get(`/v1/vaults/${vault}/state`, laptop.access)).json;
+    for (const [token, body] of [[laptop.access, "first"], [laptop.access, "first"], [phone.access, "second"]]) {
+      const res = await put(device, token!, bytes(body!));
+      expect(res.status).toBe(200);
+      expect(res.json).toEqual({ revision: "9", version: "0" });
+    }
+    const after = (await get(`/v1/vaults/${vault}/state`, phone.access)).json;
+    expect(after).toEqual({ ...before, revision: "9", removed: [{ syncDeviceId: device, record: b64("first") }] });
+    expect((await put(device, laptop.access, new Uint8Array())).status).toBe(400);
+    expect((await put(device, laptop.access, new Uint8Array(16385))).status).toBe(400);
+    expect((await put("AB".repeat(16), laptop.access, bytes("x"))).status).toBe(400);
+    expect((await put("abc", laptop.access, bytes("x"))).status).toBe(400);
+    expect((await put(device, "bad", bytes("x"))).status).toBe(401);
+    expect((await put(device, guest.access, bytes("x"))).status).toBe(404);
+    for (const e of [laptopEvents, laptop2Events, phoneEvents]) expect((await e.event()).revision).toBe("9");
   });
 });
 
@@ -715,8 +739,8 @@ describe("objects", () => {
     expect((await call("PUT", `/v1/vaults/${vault}/moved`, { token: laptop.access, body: "x" })).status).toBe(200);
     expect((await call("DELETE", `/v1/vaults/${vault}/moved`, { token: laptop.access })).status).toBe(200);
     for (const e of [laptopEvents, laptop2Events, phoneEvents]) {
-      expect((await e.event()).revision).toBe("9");
       expect((await e.event()).revision).toBe("10");
+      expect((await e.event()).revision).toBe("11");
     }
   });
 

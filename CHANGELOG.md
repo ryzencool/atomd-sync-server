@@ -2,6 +2,23 @@
 
 每个版本分两部分：**自部署**是自己部署的人要看的；**官方服务**是只在官方 atomd Sync 里开启的功能（见 [docs/OFFICIAL.md](docs/OFFICIAL.md)），自部署不设相关变量就不受影响。
 
+## 0.5.0
+
+2026-12-27。
+
+**自部署**
+
+- 可以把一台设备从库里移除：在 App 的 **设置 › 同步 › 设备** 里点「移除」，那台设备就停止同步这个库，已在它上面的文件不受影响，也不会被退出登录。需要 1.17.0 之后的 App；服务器还是旧版本时，App 会提示先更新。
+- 更新时数据库在启动时自动迁移（多一张 `vault_removed_devices` 表），不用动手。Cloudflare 版同样支持。
+- 更新后不能直接换回 0.4.0，它会拒绝启动。一定要换回去时，先停下服务、备份数据库，按所用的数据库执行一行，再启动 0.4.0；只会丢掉移除记录：
+  - SQLite：`DROP TABLE vault_removed_devices; DELETE FROM schema_migrations WHERE version = 6;`
+  - PostgreSQL：`DROP TABLE vault_removed_devices; DELETE FROM schema_migrations WHERE version = 11;`
+- 接口：新增 `PUT /v1/vaults/{v}/devices/{syncDeviceId}/removed`，`GET /v1/vaults/{v}/state` 多返回 `removed`，见 `protocol-v1.md`。
+
+**官方服务**
+
+- 已登录的设备也能调 `POST /v1/session/codes` 为另一台设备生成登录码（原来只有自部署可以）：App 里扫一下二维码就能加入，新设备不用再登录 Dino ID。码 10 分钟有效、用一次就失效。
+
 ## 0.4.0
 
 0.1.0 之后第一个发布的镜像，包含 0.2.0、0.3.0 的改动。

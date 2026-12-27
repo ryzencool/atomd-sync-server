@@ -2,7 +2,7 @@
 //! file in a temporary folder (no database server to run).
 use super::*;
 
-async fn send(
+pub(super) async fn send(
     app: &Router,
     method: &str,
     path: &str,
@@ -59,7 +59,7 @@ async fn sqlite_server() {
     let dir = scratch();
     let url = format!("sqlite://{}", dir.join("sync.db").display());
     let db = Db::Lite(db::open_sqlite(&url).await.unwrap());
-    assert_eq!(migrate::run(&db).await.unwrap(), 5);
+    assert_eq!(migrate::run(&db).await.unwrap(), 6);
     assert_eq!(migrate::run(&db).await.unwrap(), 0, "applied once");
     let files = dir.join("files");
     std::fs::create_dir_all(&files).unwrap();
@@ -418,6 +418,14 @@ async fn sqlite_server() {
     );
     assert!(seen["moved"].is_null());
     assert_eq!(send(&app, "PUT", &moved, &laptop, Vec::new()).await.0, 400);
+
+    // A device removed from the vault, by a member and not by a stranger.
+    let invite = auth::new_code(&db, None, None, 60).await.unwrap();
+    let (stranger, _) = sign_in(&app, &invite).await;
+    check_removed(&app, &id, &laptop, &phone, &stranger).await;
+    assert_eq!(next_event(&mut events).await["type"], "vault.changed");
+    quiet(&mut events).await;
+
     let pairing = format!("/v1/vaults/{id}/pairings/{}", "9".repeat(32));
     assert_eq!(
         send(&app, "PUT", &pairing, &phone, b"hello".to_vec())

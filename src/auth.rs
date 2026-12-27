@@ -403,27 +403,10 @@ pub(super) async fn exchange(
     if let Some(codes) = &app.auth.codes {
         let input: SignIn = serde_json::from_slice(&body).map_err(|_| S::BAD_REQUEST)?;
         let code = normalize_code(bearer_token(&headers)?).ok_or(S::UNAUTHORIZED)?;
-        // Spent in its own commit: a code never signs in twice, whatever follows.
-        let spent: Option<Option<Uuid>> = sql!(
-            "UPDATE login_codes SET used_at=clock_timestamp()
-            WHERE code_hash=$1 AND used_at IS NULL AND expires_at>clock_timestamp()
-            RETURNING account_id"
-        )
-        .bind(digest(&code).as_slice())
-        .scalar_optional(&app.db)
-        .await
-        .map_err(unavailable)?;
-        let account = spent.ok_or(S::UNAUTHORIZED)?;
+        let account = spend(&app.db, &code).await?;
         let mut tx = app.db.begin().await.map_err(unavailable)?;
         let account = match account {
-            Some(id) => {
-                sql!("SELECT id FROM accounts WHERE id=$1 AND disabled_at IS NULL FOR SHARE")
-                    .bind(id)
-                    .scalar_optional(&mut tx)
-                    .await
-                    .map_err(unavailable)?
-                    .ok_or(S::FORBIDDEN)?
-            }
+            Some(id) => enabled(&mut tx, id).await?,
             None => {
                 let id: Uuid = sql!(
                     "INSERT INTO accounts(issuer,subject)
@@ -448,6 +431,17 @@ pub(super) async fn exchange(
     }
     if let Some(dino) = &app.auth.oidc {
         let input: SignIn = serde_json::from_slice(&body).map_err(|_| S::BAD_REQUEST)?;
+        // A code a device signed in here made for another one: that one
+        // needs no Dino ID. A token of Dino ID's never reads as a code.
+        if let Some(code) = bearer_token(&headers).ok().and_then(normalize_code) {
+            let account = spend(&app.db, &code).await?.ok_or(S::UNAUTHORIZED)?;
+            let mut tx = app.db.begin().await.map_err(unavailable)?;
+            let account = enabled(&mut tx, account).await?;
+            let device = device_of(&mut tx, account, input.device).await?;
+            let result = open_session(&mut tx, device).await?;
+            tx.commit().await.map_err(unavailable)?;
+            return Ok(result);
+        }
         let verified = dino.issuer.verify(&headers).await?;
         let (mut tx, device) = signed_in(&app.db, dino, &verified.subject, input.device).await?;
         let result = open_session(&mut tx, device).await?;
@@ -474,6 +468,31 @@ pub(super) async fn exchange(
     let result = open_session(&mut tx, device).await?;
     tx.commit().await.map_err(unavailable)?;
     Ok(result)
+}
+
+/// Spends the login code `code`: the account it signs in to (None: it makes
+/// one). In its own commit: a code never signs in twice, whatever follows.
+async fn spend(db: &Db, code: &str) -> Result<Option<Uuid>> {
+    let spent: Option<Option<Uuid>> = sql!(
+        "UPDATE login_codes SET used_at=clock_timestamp()
+        WHERE code_hash=$1 AND used_at IS NULL AND expires_at>clock_timestamp()
+        RETURNING account_id"
+    )
+    .bind(digest(code).as_slice())
+    .scalar_optional(db)
+    .await
+    .map_err(unavailable)?;
+    spent.ok_or(S::UNAUTHORIZED)
+}
+
+/// The account `id`, held to the end of `tx`, unless it is disabled.
+async fn enabled(tx: &mut Tx, id: Uuid) -> Result<Uuid> {
+    sql!("SELECT id FROM accounts WHERE id=$1 AND disabled_at IS NULL FOR SHARE")
+        .bind(id)
+        .scalar_optional(tx)
+        .await
+        .map_err(unavailable)?
+        .ok_or(S::FORBIDDEN)
 }
 
 /// `subject` signed in with Dino ID: its device, in the transaction the
@@ -750,7 +769,7 @@ pub(super) async fn new_code(
 }
 
 /// A device signed in makes a code for another device of its account; it
-/// lives ten minutes. Only where devices sign in by code.
+/// lives ten minutes. Where devices sign in by code, or with Dino ID.
 pub(super) async fn login_code(
     State(app): State<App>,
     uri: Uri,
@@ -767,7 +786,7 @@ pub(super) async fn login_code(
     if uri.query().is_some() {
         return Err(S::BAD_REQUEST);
     }
-    if app.auth.codes.is_none() {
+    if app.auth.codes.is_none() && app.auth.oidc.is_none() {
         return Err(S::NOT_FOUND);
     }
     let input: For = if body.is_empty() {

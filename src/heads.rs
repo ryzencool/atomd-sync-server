@@ -287,7 +287,19 @@ pub(super) async fn state(
             .scalar_optional(&mut tx)
             .await
             .map_err(unavailable)?;
+    let removed: Vec<(String, Vec<u8>)> = sql!(
+        "SELECT encode(sync_device_id,'hex') AS id,record
+        FROM vault_removed_devices WHERE vault_id=$1 ORDER BY sync_device_id"
+    )
+    .bind(vault)
+    .fetch_all(&mut tx)
+    .await
+    .map_err(unavailable)?;
     tx.commit().await.map_err(unavailable)?;
+    let removed: Vec<_> = removed
+        .into_iter()
+        .map(|(id, record)| json!({"syncDeviceId":id,"record":STANDARD.encode(record)}))
+        .collect();
     let mut heads = Vec::new();
     let mut devices = Vec::new();
     for (id, record, head, version, epoch) in rows {
@@ -298,8 +310,37 @@ pub(super) async fn state(
             heads.push(json!({"syncDeviceId":id,"head":STANDARD.encode(bytes),"version":version.to_string(),"keyEpoch":epoch}));
         }
     }
-    let data = json!({"revision":revision.to_string(),"keyEpoch":epoch,"heads":heads,"devices":devices,"moved":moved.map(|b|STANDARD.encode(b))});
+    let data = json!({"revision":revision.to_string(),"keyEpoch":epoch,"heads":heads,"devices":devices,"removed":removed,"moved":moved.map(|b|STANDARD.encode(b))});
     Ok((etag, Json(data)).into_response())
+}
+
+/// The mark that a device was removed from the vault, sealed (only its
+/// devices read it, with the heads: [`state`]). The first one stands. Its
+/// record and head stay, and it need not have written here: a vault moved
+/// to this server brings the marks along.
+pub(super) async fn remove(
+    State(app): State<App>,
+    Path((vault, raw)): Path<(Uuid, String)>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Json<Value>> {
+    let id = sync_id(&raw)?;
+    if body.is_empty() || body.len() > 16384 {
+        return Err(S::BAD_REQUEST);
+    }
+    let device = app.device(&headers).await?;
+    let mut w = Write::begin(&app, device, vault).await?;
+    let new = sql!(
+        "INSERT INTO vault_removed_devices(vault_id,sync_device_id,record) VALUES($1,$2,$3)
+        ON CONFLICT (vault_id,sync_device_id) DO NOTHING"
+    )
+    .bind(vault)
+    .bind(id.as_slice())
+    .bind(body.as_ref())
+    .execute(&mut w.tx)
+    .await
+    .map_err(unavailable)?;
+    w.finish(new > 0, 0).await
 }
 
 /// The note that the vault went elsewhere, sealed (only its devices read

@@ -170,6 +170,19 @@ CREATE TABLE blob_key (
 ) STRICT;
 `,
   ],
+  [
+    3,
+    `
+-- migrations/sqlite/0006_removed_devices.sql.
+CREATE TABLE vault_removed_devices (
+    vault_id TEXT NOT NULL REFERENCES vaults,
+    sync_device_id TEXT NOT NULL CHECK (length(sync_device_id) = 32),
+    record BLOB NOT NULL CHECK (length(record) BETWEEN 1 AND 16384),
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (vault_id, sync_device_id)
+) STRICT;
+`,
+  ],
 ];
 
 /** The tables `/readyz` looks for, as the Rust server's. */
@@ -182,6 +195,7 @@ export const TABLES = [
   "vault_heads",
   "storage_accounts",
   "storage_objects",
+  "vault_removed_devices",
   "vault_pairings",
   "login_codes",
 ];

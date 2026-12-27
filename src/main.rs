@@ -177,12 +177,12 @@ async fn ready(State(app): State<App>) -> Result<StatusCode> {
          AND NOT EXISTS (
             SELECT FROM unnest(ARRAY['accounts','devices','vaults','vault_members',
                 'vault_records','vault_heads','storage_accounts','storage_objects',
-                'vault_pairings','login_codes']) t
+                'vault_removed_devices','vault_pairings','login_codes']) t
             WHERE to_regclass(t) IS NULL)",
         sqlite: "SELECT EXISTS (SELECT 1 FROM pragma_table_info('vault_heads') WHERE name='key_epoch')
          AND (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('accounts',
             'devices','vaults','vault_members','vault_records','vault_heads','storage_accounts',
-            'storage_objects','vault_pairings','login_codes')) = 10",
+            'storage_objects','vault_removed_devices','vault_pairings','login_codes')) = 11",
     )
     .scalar(&app.db)
     .await
@@ -269,6 +269,10 @@ fn router(app: App) -> Router {
             put(heads::put_moved).delete(heads::drop_moved),
         )
         .route("/v1/vaults/{id}/devices/{device}", put(heads::register))
+        .route(
+            "/v1/vaults/{id}/devices/{device}/removed",
+            put(heads::remove),
+        )
         .route("/v1/vaults/{id}/heads/{device}", put(heads::publish))
         .route("/v1/vaults/{id}/entries", get(objects::entries))
         .layer(DefaultBodyLimit::max(32768));

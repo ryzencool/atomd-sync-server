@@ -33,7 +33,7 @@ cargo run --locked
 
 - 服务第一次启动、还没有账号时，在日志里打印一个 7 天有效的邀请码。用它登录会新建账号。
 - `atomd-sync-server invite` 随时再发邀请码（每个码建一个新账号）。
-- 已登录的设备调 `POST /v1/session/codes`（App 里「同步 › 在另一台设备登录」）得到一个 10 分钟有效的码，登录到同一个账号；每个账号同时最多 5 个未用的码。
+- 已登录的设备调 `POST /v1/session/codes`（App 里「同步 › 在另一台设备登录」）得到一个 10 分钟有效的码，登录到同一个账号；每个账号同时最多 5 个未用的码。用 Dino ID 登录的服务也一样，只是第一台设备要登录 Dino ID。
 - 兑换：`POST /v1/session/exchange`，`Authorization: Bearer <登录码>`，请求体 `{}` 或 `{"device":"<上次的设备 UUID>"}`。码先在独立事务里作废，再建会话，所以失败了也不能重用。
 
 用 Dino ID 登录（`ATOMD_SIGN_IN=dino`）只有官方服务用，见 [OFFICIAL.md](OFFICIAL.md)。
@@ -74,8 +74,9 @@ SQLite 只开一个连接，事务排队执行，所以不需要行锁；事务�
 ## 设备与 Head
 
 - `PUT /v1/vaults/{id}/devices/{syncDeviceId}`：`{"record":"<base64>"}`。同步设备 ID 是 32 位小写 hex，不是登录设备 UUID。首次写入绑定当前安装实例；重复提交相同字节不增加 revision。只有原安装实例能更新绑定的记录。
+- `PUT /v1/vaults/{id}/devices/{syncDeviceId}/removed`：正文就是加密的移除标记（二进制，1 至 16384 字节）。库的可写成员能移除任一设备；每台设备一条，先到的为准，重复提交不增加 revision。只存标记，不删记录和 Head，也不拦该设备之后的写入。
 - `PUT /v1/vaults/{id}/heads/{syncDeviceId}`：`{"expectedVersion":"0","operationId":"<非零 UUID>","keyEpoch":1,"head":"<base64>"}`。设备记录和 Head 解码后分别限 16 KiB。成功返回当前 `{version,revision}`，两者为十进制字符串。超时重试需保留原请求（包括原密文和操作 ID），只对最近一次成功发布去重；收到 409 时重读状态并检查绑定、代次和版本，不得直接提高版本重试。
-- `GET /v1/vaults/{id}/state`：返回 `{revision,keyEpoch,devices,heads,moved}`。设备和 Head 数组按 `syncDeviceId` 排序，尚未发布的设备不产生空 Head。`moved` 为迁移标记的 base64 或 null。可用上次 ETag 发送 `If-None-Match`，已授权且未变化时返回 304。
+- `GET /v1/vaults/{id}/state`：返回 `{revision,keyEpoch,devices,heads,removed,moved}`。设备和 Head 数组按 `syncDeviceId` 排序，尚未发布的设备不产生空 Head。`removed` 为 `{syncDeviceId,record}` 数组。`moved` 为迁移标记的 base64 或 null。可用上次 ETag 发送 `If-None-Match`，已授权且未变化时返回 304。
 
 客户端仍须先上传所有对象再发布 Head；服务端不解密或验证对象引用图。登录安装实例由本地配置预置，尚无线上设备注册或密钥轮换功能。
 
@@ -94,6 +95,8 @@ SQLite 只开一个连接，事务排队执行，所以不需要行锁；事务�
 退出登录只移除当前登录的令牌对。撤销设备会在独立同步库标记该安装实例的 `revoked_at`，并在同一事务删除该设备的所有动态会话，提交后清除本进程的固定测试令牌。再次使用旧授权码、固定令牌或重启服务都不能绕过设备状态检查。撤销与授权码兑换通过设备行锁排序；两台设备互撤时按 UUID 顺序加锁并复核调用者，避免同时撤销双方。跨进程即时通知尚未实现。
 
 撤销是停止该安装实例对所有 Vault 的后续访问，不是远程擦除。它不删除账号、成员、设备绑定、Head、密文或本地文件，不轮换密钥，也不能收回已经下载的数据或保证撤回已开始的请求。若怀疑密钥泄漏，仅撤销设备不够。
+
+只想让一台设备不再同步某个库，用上面的移除标记，它不影响登录。
 
 ## Cloudflare Workers 版
 

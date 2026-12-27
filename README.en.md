@@ -1,13 +1,13 @@
 # atomd sync server
 
-Sync your [atomd](https://app.dinoai.fun/docs/atomd/) vaults through a server of your own. Notes, file names and vault names are encrypted on your devices before they leave them: the server and whoever runs it only ever see ciphertext. The official atomd Sync runs this same code.
+Sync your [atomd](https://atomd.dinoai.fun/docs/) vaults through a server of your own. Notes, file names and vault names are encrypted on your devices before they leave them: the server and whoever runs it only ever see ciphertext. The official atomd Sync runs this same code.
 
 [中文](README.md)
 
 ## What you need
 
 - **A machine with Docker**: a NAS, a small home server or a VPS; 1 CPU and 512 MB of memory are enough. No machine? Deploy it to your own Cloudflare account instead: see [cloudflare/](cloudflare/README.md).
-- **Own-storage sync in the app**: atomd needs it to sync through a server of your own. It starts with a free 30-day trial; after that, buy it once in the app under **Settings › Sync › Plan**, or get it with any atomd Sync subscription. When it ends, only syncing pauses; the files on your devices stay as they are. The server itself is free and open source.
+- **Own-storage sync in the app**: atomd needs it to sync through a server of your own. It starts with a free 30-day trial; after that, buy it once in the app under **Settings › Membership**, or get it with any atomd Sync subscription. When it ends, only syncing pauses; the files on your devices stay as they are. The server itself is free and open source.
 
 ## Up in five minutes
 

@@ -77,7 +77,7 @@ async fn isolated_vaults() {
         .connect_with(options.options([("search_path", schema.as_str())]))
         .await
         .unwrap();
-    assert_eq!(migrate::run(&Db::Pg(db.clone())).await.unwrap(), 10);
+    assert_eq!(migrate::run(&Db::Pg(db.clone())).await.unwrap(), 11);
     assert_eq!(
         migrate::run(&Db::Pg(db.clone())).await.unwrap(),
         0,
@@ -255,6 +255,11 @@ async fn isolated_vaults() {
     quiet(&mut outsider).await;
     for socket in [&mut owner, &mut mobile] {
         assert_eq!(next_event(socket).await["revision"], "7");
+    }
+    check_removed(&app, id, "alice", "phone", "bob").await;
+    for socket in [&mut owner, &mut mobile] {
+        assert_eq!(next_event(socket).await["revision"], "8");
+        quiet(socket).await;
     }
     check_objects(&app, &db, id, &root, alice).await;
     let after = storage(&app, "alice").await;
@@ -614,6 +619,48 @@ async fn check_head_permissions(app: &Router, db: &PgPool, id: &str, viewer: &mu
         .await
         .unwrap();
     assert_eq!(state(app, id, "bob", &tag).await.0, 404);
+}
+
+/// Removing a device of the vault: any member writes the mark, the first
+/// one stands, and every device reads it with the heads. One new revision.
+async fn check_removed(app: &Router, id: &str, one: &str, other: &str, outsider: &str) {
+    let mark = |device: &str| format!("/v1/vaults/{id}/devices/{device}/removed");
+    let put = async |url: &str, token: &str, body: Vec<u8>| {
+        let (status, reply) = sqlite::send(app, "PUT", url, token, body).await;
+        (
+            status,
+            serde_json::from_slice(&reply).unwrap_or(Value::Null),
+        )
+    };
+    let before = state(app, id, one, "").await.2;
+    assert_eq!(before["removed"], json!([]));
+    // A device that never wrote here: a moved vault brings such marks.
+    let device = format!("{:032x}", 0xab);
+    let url = mark(&device);
+    let first = put(&url, one, b"first".to_vec()).await;
+    assert_eq!(first.0, 200);
+    // Again, by anyone: what is there stands, and nobody is woken.
+    assert_eq!(put(&url, one, b"first".to_vec()).await, first);
+    assert_eq!(put(&url, other, b"second".to_vec()).await, first);
+
+    let after = state(app, id, other, "").await.2;
+    assert_eq!(after["revision"], first.1["revision"]);
+    assert_eq!(
+        after["removed"],
+        json!([{"syncDeviceId":device,"record":STANDARD.encode(b"first")}])
+    );
+    // Nothing else of the vault changed.
+    assert_eq!(after["heads"], before["heads"]);
+    assert_eq!(after["devices"], before["devices"]);
+
+    for body in [Vec::new(), vec![1; 16385]] {
+        assert_eq!(put(&mark(&"cd".repeat(16)), one, body).await.0, 400);
+    }
+    for bad in ["abc", &"AB".repeat(16)] {
+        assert_eq!(put(&mark(bad), one, vec![1]).await.0, 400);
+    }
+    assert_eq!(put(&url, "nobody", vec![1]).await.0, 401);
+    assert_eq!(put(&url, outsider, vec![1]).await.0, 404);
 }
 
 use futures_util::{SinkExt, StreamExt};

@@ -484,6 +484,7 @@ export class SyncServer extends DurableObject<Env> {
       ["/v1/vaults/:id/state", { GET: (q, p) => this.state(q, p) }],
       ["/v1/vaults/:id/moved", { PUT: (q, p) => this.putMoved(q, p), DELETE: (q, p) => this.dropMoved(q, p) }],
       ["/v1/vaults/:id/devices/:device", { PUT: (q, p) => this.register(q, p) }],
+      ["/v1/vaults/:id/devices/:device/removed", { PUT: (q, p) => this.removeDevice(q, p) }],
       ["/v1/vaults/:id/heads/:device", { PUT: (q, p) => this.publish(q, p) }],
       ["/v1/vaults/:id/entries", { GET: (q, p, u) => this.entries(q, p, u) }],
       ["/v1/vaults/:id/objects/prepare", { POST: (q, p) => this.prepare(q, p) }],
@@ -1162,11 +1163,36 @@ export class SyncServer extends DurableObject<Env> {
         keyEpoch: v.key_epoch,
         heads,
         devices,
+        removed: this.all(
+          "SELECT sync_device_id, record FROM vault_removed_devices WHERE vault_id=? ORDER BY sync_device_id",
+          vault,
+        ).map((r) => ({ syncDeviceId: r.sync_device_id, record: toBase64(blob(r.record)!) })),
         moved: moved ? toBase64(blob(moved.data)!) : null,
       },
       200,
       { etag: tag },
     );
+  }
+
+  /** The sealed mark that a device was removed from the vault: the first one stands. */
+  private async removeDevice(req: Request, [rawId, rawDevice]: Params): Promise<Response> {
+    const vault = pathUuid(rawId);
+    const id = syncId(segment(rawDevice));
+    const body = await readBody(req, BODY_LIMIT);
+    if (body.length === 0 || body.length > 16384) fail(400);
+    const device = await this.device(req);
+    return this.written(vault, () => {
+      const w = this.writeBegin(device, vault);
+      const added = this.all(
+        `INSERT INTO vault_removed_devices(vault_id,sync_device_id,record,created_at) VALUES (?,?,?,?)
+         ON CONFLICT (vault_id,sync_device_id) DO NOTHING RETURNING 1 AS x`,
+        vault,
+        id,
+        buf(body),
+        Date.now(),
+      ).length;
+      return { ...this.writeFinish(vault, w.revision, added > 0), version: 0 };
+    });
   }
 
   /** The sealed note that the vault went elsewhere, read with the heads. */

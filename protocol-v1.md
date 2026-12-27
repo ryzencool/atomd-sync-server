@@ -21,8 +21,9 @@
 | GET `/devices` | 仅当前账号，禁止查询参数。返回 `{accountId, devices: [{deviceId, createdAtMs, current}]}`，只含未撤销安装实例，恰有一个本机。登记时间为 Unix 毫秒，不表明设备在线 |
 | DELETE `/devices/{deviceId}` | 撤销当前账号的另一安装实例及其所有会话，保留每库的设备记录和 Head。无查询参数，幂等 204；本机 409，其他账号与未知目标均 404。不是远程擦除或密钥轮换 |
 | GET / POST `/vaults` | 列出有效成员的库；新建提交 syncVaultId、加密名称、format、包装后的 vault.key。事务中创建库、owner 和初始记录，重复 ID 不覆盖现有数据 |
-| GET `/vaults/{v}/state` | 同一读快照返回 revision、keyEpoch、全部 heads、device records、迁移标记；授权后按 If-None-Match 返回 304。不得暴露空 Head |
+| GET `/vaults/{v}/state` | 同一读快照返回 revision、keyEpoch、全部 heads、device records、移除标记 `removed: [{syncDeviceId, record}]`（0.5.0 起）、迁移标记；授权后按 If-None-Match 返回 304。不得暴露空 Head |
 | PUT `/vaults/{v}/devices/{syncDeviceId}` | 首次原子绑定安装实例并写入加密设备记录；已绑定只能由原设备更新，不得认领未绑定的导入记录 |
+| PUT `/vaults/{v}/devices/{syncDeviceId}/removed` | 0.5.0 起。正文是加密的移除标记（1 至 16384 字节的二进制，否则 400）：库的任一可写成员都能移除任一设备，不要求该设备在这台服务上写过东西（库搬过来时带着旧标记）。每台设备一条，先到的为准，重复提交返回当前 revision，不改内容。不删设备记录和 Head，不影响登录，也不阻止该设备继续写：停不停由它自己的客户端看到标记后决定。返回 `{version:"0",revision}` |
 | PUT `/vaults/{v}/heads/{syncDeviceId}` | `{expectedVersion,operationId,keyEpoch,head}`，首发版本 0；返回 `{version,revision}` |
 | GET / PUT `/vaults/{v}/records/{key}` | key 为无填充 base64url 编码的原始键，仅接受表中白名单；普通更新只允许 owner 以版本条件修改包装密钥和兼容格式，迁移与 GC 保留专用流程 |
 | POST `/vaults/{v}/objects/prepare` | 一批文件要上传：逐项返回已有、上传地址或拒绝，并预占额度。见下文「文件传输」 |
@@ -59,7 +60,7 @@
 
 **日志**：上传和下载地址都是权限，设备和服务都不记录、不放进错误信息。
 
-`Remote` 映射：`heads/<hex>` 和 `devices/<hex>` 分别映射到 vault_heads 两列，`heads/moved` 属于 vault_records，`objects/`、`packs/` 使用 storage_objects。普通客户端不开放 delete，未支持的操作明确报错。建库是专用原子接口，不能逐条转发通用初始化 put。不得允许通过任意 key 绕开专用接口。
+`Remote` 映射：`heads/<hex>` 和 `devices/<hex>` 分别映射到 vault_heads 两列，`heads/<hex>.removed` 属于 vault_removed_devices，`heads/moved` 属于 vault_records，`objects/`、`packs/` 使用 storage_objects。普通客户端不开放 delete，未支持的操作明确报错。建库是专用原子接口，不能逐条转发通用初始化 put。不得允许通过任意 key 绕开专用接口。
 
 ## 必须满足的事务与恢复条件
 
