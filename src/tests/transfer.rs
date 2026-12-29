@@ -268,6 +268,7 @@ pub(super) async fn direct(state: &App, vault: &str, token: &str, outsider: &str
     let mut brief = state.clone();
     brief.transfer = objects::Transfer {
         grant: Duration::from_secs(1),
+        ..brief.transfer
     };
     let quick = router(brief.clone());
     let wanted = json!({"objects":[{"key":pack('3'),"size":"3"},{"key":pack('4'),"size":"4"}]});

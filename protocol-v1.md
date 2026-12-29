@@ -14,16 +14,16 @@
 |---|---|
 | POST `/devices` | 经登录授权注册安装实例，返回设备绑定会话 |
 | POST `/session/exchange` | 本机预览用单次授权码换取设备绑定会话，返回 `{accessToken, expiresIn, refreshToken, refreshExpiresIn}`，两个有效期单位为秒，禁止缓存 |
-| POST `/session/refresh` | 本机预览以刷新凭证作 Bearer，无查询参数。复核设备和账号后轮换访问和刷新凭证，旧 WS 关闭。返回结构同 exchange；刷新凭证不可重用，不延长绝对截止时间 |
+| POST `/session/refresh` | 本机预览以刷新凭证作 Bearer，无查询参数。复核设备和账号后轮换访问和刷新凭证，旧 WS 关闭。返回结构同 exchange；旧刷新凭证在新的访问凭证第一次被用到时作废（`GET /session` 不算）：在那之前（响应丢失、手机在续期时休眠）可以用它再续一次，上一次给出的两份随即失效。不延长绝对截止时间 |
 | DELETE `/session` | 撤销当前登录的访问及刷新凭证并关闭相关 WS，不影响其他会话 |
 | GET `/session` | 根据绑定凭证返回 `{accountId, deviceId}`，不接受查询参数。此处 deviceId 是安装实例 UUID，不是每库的 syncDeviceId |
 | GET `/storage` | 仅当前账号，禁止查询参数。返回 `{accountId, storage}`，无个人额度记录时 `storage` 为 null，否则为 `{quotaBytes, usedBytes, reservedBytes, writableUntilMs, expired}`。时间是可空的 Unix 毫秒，是否到期以服务端为准 |
 | GET `/devices` | 仅当前账号，禁止查询参数。返回 `{accountId, devices: [{deviceId, createdAtMs, current}]}`，只含未撤销安装实例，恰有一个本机。登记时间为 Unix 毫秒，不表明设备在线 |
-| DELETE `/devices/{deviceId}` | 撤销当前账号的另一安装实例及其所有会话，保留每库的设备记录和 Head。无查询参数，幂等 204；本机 409，其他账号与未知目标均 404。不是远程擦除或密钥轮换 |
+| DELETE `/devices/{deviceId}` | 撤销当前账号的另一安装实例、其所有会话和它新建的只读钥匙，保留每库的设备记录和 Head。无查询参数，幂等 204；本机 409，其他账号与未知目标均 404。不是远程擦除或密钥轮换 |
 | GET / POST `/vaults` | 列出有效成员的库；新建提交 syncVaultId、加密名称、format、包装后的 vault.key。事务中创建库、owner 和初始记录，重复 ID 不覆盖现有数据 |
 | GET `/vaults/{v}/state` | 同一读快照返回 revision、keyEpoch、全部 heads、device records、移除标记 `removed: [{syncDeviceId, record}]`（0.5.0 起）、迁移标记；授权后按 If-None-Match 返回 304。不得暴露空 Head |
 | PUT `/vaults/{v}/devices/{syncDeviceId}` | 首次原子绑定安装实例并写入加密设备记录；已绑定只能由原设备更新，不得认领未绑定的导入记录 |
-| PUT `/vaults/{v}/devices/{syncDeviceId}/removed` | 0.5.0 起。正文是加密的移除标记（1 至 16384 字节的二进制，否则 400）：库的任一可写成员都能移除任一设备，不要求该设备在这台服务上写过东西（库搬过来时带着旧标记）。每台设备一条，先到的为准，重复提交返回当前 revision，不改内容。不删设备记录和 Head，不影响登录，也不阻止该设备继续写：停不停由它自己的客户端看到标记后决定。返回 `{version:"0",revision}` |
+| PUT `/vaults/{v}/devices/{syncDeviceId}/removed` | 0.5.0 起。正文是加密的移除标记（1 至 16384 字节的二进制，否则 400）：库的任一可写成员都能移除任一设备，不要求该设备在这台服务上写过东西（库搬过来时带着旧标记）。每台设备一条，先到的为准，重复提交返回当前 revision，不改内容。不删设备记录和 Head，不影响登录（该设备新建的只读钥匙会失效，见「只读钥匙」），也不阻止该设备继续写：停不停由它自己的客户端看到标记后决定。返回 `{version:"0",revision}` |
 | PUT `/vaults/{v}/heads/{syncDeviceId}` | `{expectedVersion,operationId,keyEpoch,head}`，首发版本 0；返回 `{version,revision}` |
 | GET / PUT `/vaults/{v}/records/{key}` | key 为无填充 base64url 编码的原始键，仅接受表中白名单；普通更新只允许 owner 以版本条件修改包装密钥和兼容格式，迁移与 GC 保留专用流程 |
 | POST `/vaults/{v}/objects/prepare` | 一批文件要上传：逐项返回已有、上传地址或拒绝，并预占额度。见下文「文件传输」 |
@@ -31,7 +31,34 @@
 | POST `/vaults/{v}/objects/download` | 一批要下载：逐项返回下载地址或不存在 |
 | GET / PUT `/blobs/{token}` | 服务端自己存文件时（本机硬盘、Worker 的 R2）发出的地址；令牌即权限，不带 Bearer |
 | GET `/vaults/{v}/entries?prefix=...&cursor=...` | 合并三类存储，按原始键排序分页，返回 key、字节数、修改毫秒时间；游标绑定库和前缀，客户端取齐全部页。精确查询用 key 代替 prefix |
+| GET / POST `/vaults/{v}/read-keys` | 列出、新建只读钥匙。见下文「只读钥匙」 |
+| DELETE `/vaults/{v}/read-keys/{keyId}` | 删除一把只读钥匙，立即失效；没有这把也是 204 |
 | WS `/events` | 仅向有效成员发送 `{type:"vault.changed",vaultId,revision}`；重连、前台恢复和定时兜底均重新读 state |
+
+## 只读钥匙
+
+给一个程序读一个库用，代替设备登录：不过期、不轮换，只能读，只限一个库，随时可删。`GET /info` 里有 `"readKeys": true` 的服务才支持。
+
+**新建** `POST /vaults/{v}/read-keys` `{"name"}` → 201 `{"id","key","name","createdAt"}`。`key` 是 `atr_` 加 64 位小写十六进制，只在这个响应里出现一次，服务只存它的 SHA-256。`name` 去掉首尾空白后 1 至 64 个字符，否则 400；它以明文存在服务上，不要放库名。每个库最多 10 把，超出 409。
+
+**列出** `GET /vaults/{v}/read-keys` → `{"keys":[{"id","name","createdAt","lastUsedAt","device":{"id","current","syncDevices"}}]}`，按新建时间排序，含库的全部钥匙。时间是 Unix 毫秒字符串；`lastUsedAt` 没用过时为 null，每把每小时最多更新一次。`device` 是新建它的安装实例：`id` 是它的 UUID（即 GET `/devices` 的 `deviceId`），`current` 表示是不是调用者自己，`syncDevices` 是它在这个库登记过的 syncDeviceId（可能为空，按 id 排序）。服务不知道设备名：名字在 `state` 里这些 syncDeviceId 的加密设备记录中，由客户端解开。
+
+**删除** `DELETE /vaults/{v}/read-keys/{keyId}` → 204。
+
+这三个接口只接受设备的登录凭证，库的任一有效成员都能用；非成员 404。
+
+**使用**：`Authorization: Bearer atr_…`，只在四个读接口有效，返回和设备读取时相同：GET `/vaults/{v}/state`、GET `/vaults/{v}/records/{key}`、GET `/vaults/{v}/entries`、POST `/vaults/{v}/objects/download`。用在别的库 404；用在其他任何要登录的接口 401。
+
+钥匙以新建它的账号的身份读取。账号被停用、不再是库的成员，或库已删除时，钥匙失效；失效、已删和不存在的钥匙一律 401。
+
+新建它的设备被**另一台**设备移除时，钥匙在同一事务里失效，免得丢失的设备留下后路：
+
+- DELETE `/devices/{deviceId}`：该安装实例新建的全部钥匙失效。
+- PUT `/vaults/{v}/devices/{syncDeviceId}/removed`：在这个库登记过该 syncDeviceId 的安装实例，它新建的这个库的钥匙失效；标记早已存在时也一样。没有安装实例在这台服务上登记过该 syncDeviceId 时，服务不知道是谁，不影响任何钥匙。
+
+设备自己退出登录、会话过期、在同一安装实例上重新登录、自己标记自己，都不影响钥匙。在这个库登记过的 syncDeviceId 全都已被标记移除的安装实例，新建钥匙返回 403；重新加入（登记新的 syncDeviceId）后可以。移除标记不是退出登录：设备的登录还在，它就仍能重新加入；要彻底挡住一台设备，用 DELETE `/devices/{deviceId}`。
+
+订阅到期不妨碍读取，和设备一样。删除前已签发的下载地址在到期前仍可用。日志和错误信息不得包含钥匙。
 
 ## 文件传输
 
@@ -55,6 +82,8 @@
 - `{"key","result":"failed","error":404|409|507}`：404 是没有这个上传（预占已过期回收，或 uploadId 不对）；409 是文件还没到或大小不对（大小不对的会被删掉）；507 是转为已用时额度不够。失败不释放别的预占。
 
 **download** `{"keys":[…]}` → `{"objects":[…]}`，同序：`{"key","result":"found","url","size","expiresAt"}` 或 `{"key","result":"missing"}`（不存在或尚未 ready）。设备向 `url` 发 GET，同样不带 Bearer；`url` 的规则同上传。下载地址不能用来上传。
+
+服务可以给每天的下载量设上限（可选，默认没有；Cloudflare 版没有）：一个账号的所有设备合算，一个库的所有只读钥匙另外合算，按给出地址的文件大小计，用没用都算。用完后 download 整批返回 429，到下一个 UTC 日恢复；一批里一个文件都没找到时不计也不拒绝，所以上传前查重和其他接口照常。对只读钥匙带 `Retry-After`（到恢复的秒数）；对设备不带，设备当作 Busy，稍后再试，不得退出登录或当作文件丢失。
 
 **回收**：服务定时（地址有效期和 1 分钟中较短者）释放过期的预占，删除对应的、已存但未完成的文件。
 

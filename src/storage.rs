@@ -134,25 +134,38 @@ impl Storage {
         }
     }
 
-    /// Removes what the uploads `ids` left (never ready: given back, or of
-    /// the wrong length). Gone already is fine; a failure is logged and
-    /// leaves an orphan, never a visible file.
-    pub async fn remove(&self, ids: &[Uuid]) {
-        for &id in ids {
-            let done = match self {
-                Self::Disk(disk) => {
-                    let path = disk.path(id);
-                    match tokio::task::spawn_blocking(move || std::fs::remove_file(path)).await {
-                        Ok(Ok(())) => Ok(()),
-                        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                        _ => Err(DOWN),
-                    }
-                }
-                Self::S3(s3) => s3.remove(id).await,
-            };
-            if done.is_err() {
-                eprintln!("storage: could not remove the orphaned upload {id}");
+    /// Removes the bytes of the uploads `ids`, a few at once: those that
+    /// could not be removed. Gone already is fine.
+    pub async fn remove(&self, ids: &[Uuid]) -> Vec<Uuid> {
+        let mut failed = Vec::new();
+        for chunk in ids.chunks(REMOVE) {
+            let mut set = tokio::task::JoinSet::new();
+            for &id in chunk {
+                let storage = self.clone();
+                set.spawn(async move { (id, storage.remove_one(id).await) });
             }
+            let mut left: Vec<Uuid> = chunk.to_vec();
+            while let Some(joined) = set.join_next().await {
+                if let Ok((id, Ok(()))) = joined {
+                    left.retain(|other| *other != id);
+                }
+            }
+            failed.append(&mut left);
+        }
+        failed
+    }
+
+    async fn remove_one(&self, id: Uuid) -> Result<()> {
+        match self {
+            Self::Disk(disk) => {
+                let path = disk.path(id);
+                match tokio::task::spawn_blocking(move || std::fs::remove_file(path)).await {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    _ => Err(DOWN),
+                }
+            }
+            Self::S3(s3) => s3.remove(id).await,
         }
     }
 
@@ -198,6 +211,8 @@ pub(super) fn ms(at: SystemTime) -> i64 {
         .as_millis() as i64
 }
 
+/// Uploads removed at once.
+const REMOVE: usize = 8;
 const DOWN: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 /// A partial upload's file name ends so.
 const PART: &str = ".part";
@@ -224,7 +239,7 @@ const TOKEN_VERSION: u8 = 1;
 const SIGNED: usize = 1 + 16 + 1 + 8 + 8;
 
 impl Disk {
-    fn path(&self, id: Uuid) -> PathBuf {
+    pub fn path(&self, id: Uuid) -> PathBuf {
         self.root.join(id.to_string())
     }
 

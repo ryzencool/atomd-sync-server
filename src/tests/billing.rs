@@ -347,10 +347,19 @@ async fn kept(db: &Db, subject: &str) -> Option<i64> {
         .unwrap()
 }
 
+/// `subject`'s Dino ID token, issued at `ms` (milliseconds since 1970).
+fn token_of(subject: &str, ms: i64) -> crate::oidc::Verified {
+    crate::oidc::Verified {
+        subject: subject.into(),
+        issued: Some((ms / 1000).try_into().unwrap()),
+    }
+}
+
 /// Signs `subject` in as the exchange does (the Dino ID token aside):
 /// a device session's access token.
 async fn sign_in(db: &Db, dino: &auth::Dino, subject: &str) -> String {
-    let (mut tx, device) = auth::signed_in(db, dino, subject, None).await.unwrap();
+    let who = token_of(subject, now_ms() + 2000);
+    let (mut tx, device) = auth::signed_in(db, dino, &who, None).await.unwrap();
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).unwrap();
     let token = hex::encode(bytes);
@@ -440,10 +449,10 @@ pub(super) async fn scenario(db: Db, root: &Path) {
     let repeated = change(iss, 10, "early", json!([]));
     assert_eq!(push(&app, &repeated).await, 204);
     assert_eq!(kept(&db, "early").await, Some(10));
-    // The first sign-in applies it: 5000 bytes for good. Dino ID is not
-    // asked: the change says all.
+    // The first sign-in applies it: 5000 bytes for good. Dino ID, asked,
+    // says nothing newer.
     let early = sign_in(&db, &signs_in, "early").await;
-    assert_eq!(feed.times_asked("early"), 0);
+    assert_eq!(feed.times_asked("early"), 1);
     assert_eq!(
         storage_of(&db, iss, "early").await,
         Some((Some(5000), None))
@@ -655,6 +664,7 @@ pub(super) async fn scenario(db: Db, root: &Path) {
             applied: 5,
             kept: 1,
             stale: 0,
+            deleted: 0,
             ignored: 1,
             refused: 1,
         }
@@ -690,10 +700,11 @@ pub(super) async fn scenario(db: Db, root: &Path) {
         storage_of(&db, iss, "feed-only").await,
         Some((Some(7000), None))
     );
-    assert_eq!(feed.times_asked("feed-only"), 0);
+    assert_eq!(feed.times_asked("feed-only"), 1);
 
     first_sight(&db, &app, iss, &feed, &billing, &signs_in).await;
     periods_end(&db, &app, iss, &billing, &signs_in).await;
+    deleted(&db, &server, &app, iss, &feed, &signs_in).await;
     feed_task.abort();
 }
 
@@ -724,16 +735,18 @@ async fn first_sight(
     assert_eq!(storage_of(db, iss, "fresh").await, Some((Some(FREE), None)));
     assert_eq!(changes_at(db, iss, "fresh").await, None);
     assert_eq!(storage(app, &fresh).await["quotaBytes"], FREE.to_string());
-    // Asked once: signing in again asks nothing.
+    // Asked at every sign-in; the same answer changes nothing.
     sign_in(db, signs_in, "fresh").await;
-    assert_eq!(feed.times_asked("fresh"), 1);
+    assert_eq!(feed.times_asked("fresh"), 2);
+    assert_eq!(storage_of(db, iss, "fresh").await, Some((Some(FREE), None)));
 
-    // No change yet (seq 0): kept all the same, so not asked again.
+    // No change yet (seq 0): kept all the same, so the minutely task
+    // does not ask.
     feed.answer("zero", StatusCode::OK, answer(0, "zero", json!([])));
     sign_in(db, signs_in, "zero").await;
     assert_eq!(kept(db, "zero").await, Some(0));
     assert_eq!(storage_of(db, iss, "zero").await, None);
-    sign_in(db, signs_in, "zero").await;
+    assert_eq!(billing.ask_pending(db).await, Ok(0));
     assert_eq!(feed.times_asked("zero"), 1);
     // The first change after it applies.
     let past = periods(&[(now_ms() - 2 * day, PAID), (now_ms() - day, FREE)]);
@@ -809,6 +822,409 @@ async fn periods_end(
     assert_eq!(changes_at(db, iss, "fresh").await, None);
     assert_eq!(storage(app, &token).await["quotaBytes"], FREE.to_string());
     assert_eq!(billing.settle(db).await.unwrap(), 0);
+}
+
+/// How many rows of every table name the account: by its ID, a device's
+/// or a vault's.
+async fn rows_of(db: &Db, account: Uuid) -> i64 {
+    sql!(
+        "SELECT (SELECT count(*) FROM accounts WHERE id=$1)
+        + (SELECT count(*) FROM devices WHERE account_id=$1)
+        + (SELECT count(*) FROM storage_accounts WHERE account_id=$1)
+        + (SELECT count(*) FROM vaults WHERE billing_account_id=$1)
+        + (SELECT count(*) FROM vault_members WHERE account_id=$1)
+        + (SELECT count(*) FROM vault_heads WHERE account_id=$1)
+        + (SELECT count(*) FROM login_codes WHERE account_id=$1)
+        + (SELECT count(*) FROM vault_read_keys WHERE account_id=$1)
+        + (SELECT count(*) FROM download_days WHERE owner=$1)"
+    )
+    .bind(account)
+    .scalar(db)
+    .await
+    .unwrap()
+}
+
+/// The rows of each table a vault or a device brings, in all.
+async fn rows_in_all(db: &Db) -> [i64; 14] {
+    let mut counts = [0; 14];
+    for (count, query) in counts.iter_mut().zip([
+        sql!("SELECT count(*) FROM accounts"),
+        sql!("SELECT count(*) FROM devices"),
+        sql!("SELECT count(*) FROM storage_accounts"),
+        sql!("SELECT count(*) FROM vaults"),
+        sql!("SELECT count(*) FROM vault_members"),
+        sql!("SELECT count(*) FROM vault_heads"),
+        sql!("SELECT count(*) FROM vault_records"),
+        sql!("SELECT count(*) FROM vault_removed_devices"),
+        sql!("SELECT count(*) FROM vault_pairings"),
+        sql!("SELECT count(*) FROM storage_objects"),
+        sql!("SELECT count(*) FROM login_sessions"),
+        sql!("SELECT (SELECT count(*) FROM login_codes) + (SELECT count(*) FROM push_tokens)"),
+        sql!("SELECT count(*) FROM vault_read_keys"),
+        sql!("SELECT count(*) FROM download_days"),
+    ]) {
+        *count = query.scalar(db).await.unwrap();
+    }
+    counts
+}
+
+/// The vaults, files, codes and the rest of an account of `subject`:
+/// its token and first vault.
+async fn full_life(
+    db: &Db,
+    app: &Router,
+    iss: &str,
+    signs_in: &auth::Dino,
+    seq: i64,
+    subject: &str,
+) -> (String, String) {
+    let paid = change(iss, seq, subject, sync(json!(1_000_000), Value::Null));
+    assert_eq!(push(app, &paid).await, 204);
+    let token = sign_in(db, signs_in, subject).await;
+    let sync_id = format!("{seq:032x}");
+    let (status, body) = call(app, "/v1/vaults", &token, Some(payload(&sync_id))).await;
+    assert_eq!(status, 201);
+    let vault = serde_json::from_slice::<Value>(&body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for n in 0..3 {
+        let key = format!("objects/{n:02x}/{}", "ab".repeat(31));
+        let stored = transfer::store(app, &vault, &token, &key, vec![n; 40]).await;
+        assert_eq!(stored, 201);
+    }
+    assert_eq!(register(app, &vault, &token, 1).await.0, 200);
+    let head = json!({"expectedVersion":"0","operationId":Uuid::from_u128(seq as u128),
+        "keyEpoch":1,"head":STANDARD.encode(b"sealed head")});
+    let url = format!("/v1/vaults/{vault}/heads/{:032x}", 1);
+    assert_eq!(json_put(app, &url, &token, &head).await.0, 200);
+    let (status, _) = call(
+        app,
+        "/v1/session/codes",
+        &token,
+        Some(json!({"vault":vault})),
+    )
+    .await;
+    assert_eq!(status, 200);
+    read_keys::make(app, &vault, &token, "AI").await;
+    let vault_id: Uuid = vault.parse().unwrap();
+    let mut tx = db.begin().await.unwrap();
+    let device: Uuid =
+        sql!("SELECT d.id FROM devices d JOIN accounts a ON a.id=d.account_id WHERE a.subject=$1")
+            .bind(subject)
+            .scalar(&mut tx)
+            .await
+            .unwrap();
+    sql!("INSERT INTO push_tokens(device_id,service,token,environment) VALUES ($1,'apns',$2,'sandbox')")
+        .bind(device)
+        .bind(subject.as_bytes())
+        .execute(&mut tx)
+        .await
+        .unwrap();
+    sql!("INSERT INTO vault_pairings(vault_id,id,device_id,hello,answered_by) VALUES ($1,$2,$3,$4,$3)")
+        .bind(vault_id)
+        .bind(sync_id)
+        .bind(device)
+        .bind(b"hello".as_slice())
+        .execute(&mut tx)
+        .await
+        .unwrap();
+    sql!("INSERT INTO vault_removed_devices(vault_id,sync_device_id,record) VALUES ($1,$2,$3)")
+        .bind(vault_id)
+        .bind([9u8; 16].as_slice())
+        .bind(b"mark".as_slice())
+        .execute(&mut tx)
+        .await
+        .unwrap();
+    let account: Uuid = sql!("SELECT account_id FROM devices WHERE id=$1")
+        .bind(device)
+        .scalar(&mut tx)
+        .await
+        .unwrap();
+    for (owner, reader) in [(account, "devices"), (vault_id, "keys")] {
+        sql!("INSERT INTO download_days(owner,reader,day,bytes) VALUES ($1,$2,1,1)")
+            .bind(owner)
+            .bind(reader)
+            .execute(&mut tx)
+            .await
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+    (token, vault)
+}
+
+/// An account deleted in Dino ID: everything of it goes, nothing of
+/// another's; its files in the background, a restart in the middle or a
+/// storage that fails; and the person may come back, to nothing of it.
+async fn deleted(
+    db: &Db,
+    server: &App,
+    app: &Router,
+    iss: &str,
+    feed: &Feed,
+    signs_in: &auth::Dino,
+) {
+    use crate::{billing::Outcome, deletion::clear};
+    let storage::Storage::Disk(_) = &server.storage else {
+        unreachable!()
+    };
+    let time = |ms: i64| {
+        chrono::DateTime::from_timestamp_millis(ms)
+            .unwrap()
+            .to_rfc3339()
+    };
+    let gone = |seq: i64, sub: &str, at: i64| {
+        let mut change = change(iss, seq, sub, json!([]));
+        change["productAccountDeletedAt"] = json!(time(at));
+        change
+    };
+    let at = now_ms();
+    let listed = async || -> i64 {
+        sql!("SELECT count(*) FROM removed_uploads")
+            .scalar(db)
+            .await
+            .unwrap()
+    };
+    let due = async || {
+        sql!("UPDATE removed_uploads SET remove_after=now()")
+            .execute(db)
+            .await
+            .unwrap();
+    };
+    let (other, others_vault) = full_life(db, app, iss, signs_in, 100, "stays").await;
+    let mut before = rows_in_all(db).await;
+    let (token, vault) = full_life(db, app, iss, signs_in, 101, "leaves").await;
+    let account: Uuid = sql!("SELECT id FROM accounts WHERE subject='leaves'")
+        .scalar(db)
+        .await
+        .unwrap();
+    // An upload under way, its URL in a device's hands.
+    let key = format!("packs/{}", "cd".repeat(16));
+    let wanted = json!({"objects":[{"key":key,"size":"5"}]});
+    let (_, reply) = transfer::post(app, &transfer::prepare_path(&vault), &token, wanted).await;
+    let pending = reply["objects"][0].clone();
+    // It wrote in the other account's vault, as its member (nothing makes
+    // one yet): the vault keeps its head, bound to no one.
+    let theirs: Uuid = others_vault.parse().unwrap();
+    sql!("INSERT INTO vault_members(vault_id,account_id,role) VALUES ($1,$2,'editor')")
+        .bind(theirs)
+        .bind(account)
+        .execute(db)
+        .await
+        .unwrap();
+    sql!(
+        "INSERT INTO vault_heads(vault_id,sync_device_id,account_id,device_id,encrypted_head,version)
+        SELECT $1,$2,account_id,id,$2,1 FROM devices WHERE account_id=$3"
+    )
+    .bind(theirs)
+    .bind([7u8; 16].as_slice())
+    .bind(account)
+    .execute(db)
+    .await
+    .unwrap();
+    before[5] += 1;
+    // Its read keys, to its own vault and to that one.
+    let (_, own) = read_keys::make(app, &vault, &token, "own").await;
+    let (_, guest) = read_keys::make(app, &others_vault, &token, "guest").await;
+    let by_key = async || {
+        let state = |vault: &str| format!("/v1/vaults/{vault}/state");
+        [
+            call(app, &state(&vault), &own, None).await.0,
+            call(app, &state(&others_vault), &guest, None).await.0,
+        ]
+    };
+    assert_eq!(by_key().await, [200, 200]);
+    let uploads: Vec<Uuid> = sql!("SELECT upload_id FROM storage_objects WHERE vault_id=$1")
+        .bind(vault.parse::<Uuid>().unwrap())
+        .scalars(db)
+        .await
+        .unwrap();
+    assert_eq!(uploads.len(), 4);
+    let landed = async || {
+        let mut n = 0;
+        for id in &uploads {
+            n += server.storage.landed(*id).await.unwrap().is_some() as usize;
+        }
+        n
+    };
+    assert_eq!(landed().await, 3);
+
+    // Not without Dino ID's signature.
+    let body = gone(102, "leaves", at).to_string();
+    assert_eq!(hook(app, &body, None).await, 401);
+    let forged = sign("another-secret-0123456789abcdefghijklmnop", &body, now());
+    assert_eq!(hook(app, &body, Some(forged)).await, 401);
+    assert_eq!(call(app, "/v1/vaults", &token, None).await.0, 200);
+
+    // An open event stream ends with it.
+    let mut lease = server.auth.lease(db, &headers_of(&token)).await.unwrap();
+    assert_eq!(push(app, &gone(102, "leaves", at)).await, 204);
+    tokio::time::timeout(Duration::from_secs(5), lease.ended())
+        .await
+        .unwrap();
+    assert_eq!(lease.check(db).await, Err(StatusCode::UNAUTHORIZED));
+    assert_eq!(call(app, "/v1/vaults", &token, None).await.0, 401);
+    assert_eq!(by_key().await, [401, 401]);
+    assert_eq!(rows_of(db, account).await, 0);
+    assert_eq!(rows_in_all(db).await, before, "nothing of anyone else");
+    assert_eq!(call(app, "/v1/vaults", &other, None).await.0, 200);
+    let first = format!("objects/00/{}", "ab".repeat(31));
+    assert_eq!(
+        transfer::fetch(app, &others_vault, &other, &first).await,
+        (200, vec![0; 40])
+    );
+
+    // Its files: listed, and not touched while an upload could still land.
+    assert_eq!(listed().await, 4);
+    assert_eq!(clear(server).await.unwrap(), 0);
+    assert_eq!(landed().await, 3);
+    let (sent, _) = transfer::send_to(
+        app,
+        "PUT",
+        pending["url"].as_str().unwrap(),
+        &pending["headers"],
+        b"later".to_vec(),
+    )
+    .await;
+    assert_eq!(sent, 201, "a URL works until it runs out");
+    due().await;
+    // A storage that refuses: a folder where a file was. It stays listed,
+    // and the rest goes.
+    let storage::Storage::Disk(disk) = &server.storage else {
+        unreachable!()
+    };
+    let stuck = disk.path(uploads[0]);
+    std::fs::remove_file(&stuck).unwrap();
+    std::fs::create_dir(&stuck).unwrap();
+    assert_eq!(clear(server).await.unwrap(), 3);
+    assert_eq!((landed().await, listed().await), (1, 1));
+    assert_eq!(clear(server).await.unwrap(), 0, "not again at once");
+    std::fs::remove_dir(&stuck).unwrap();
+    // The server started again goes on from the list.
+    let restarted = App {
+        storage: server.storage.clone(),
+        ..server.clone()
+    };
+    due().await;
+    assert_eq!(clear(&restarted).await.unwrap(), 1);
+    assert_eq!((landed().await, listed().await), (0, 0));
+
+    // Repeated, or late from before: nothing is done.
+    assert_eq!(push(app, &gone(102, "leaves", at)).await, 204);
+    let late = change(iss, 101, "leaves", sync(json!(5000), Value::Null));
+    assert_eq!(push(app, &late).await, 204);
+    assert_eq!(kept(db, "leaves").await, Some(102));
+    // A Dino ID token from before is refused, by the time Dino ID issued
+    // it, whatever this server's clock says; it never makes an account.
+    let signs = async |issued: i64| {
+        auth::signed_in(db, signs_in, &token_of("leaves", issued), None)
+            .await
+            .map(drop)
+    };
+    for issued in [at - 600_000, at - 1000, at] {
+        assert_eq!(signs(issued).await, Err(StatusCode::FORBIDDEN));
+    }
+    let untimed = crate::oidc::Verified {
+        subject: "leaves".into(),
+        issued: None,
+    };
+    let refused = auth::signed_in(db, signs_in, &untimed, None).await;
+    assert_eq!(refused.err(), Some(StatusCode::FORBIDDEN));
+    assert_eq!(rows_in_all(db).await, before);
+    // One never seen here: known as deleted all the same.
+    assert_eq!(push(app, &gone(105, "never-seen", at)).await, 204);
+    let early = token_of("never-seen", at - 1000);
+    let refused = auth::signed_in(db, signs_in, &early, None).await;
+    assert_eq!(refused.err(), Some(StatusCode::FORBIDDEN));
+
+    // The same person again: a new account, with nothing of the old one.
+    let start = |seq: i64, sub: &str, deleted: i64| {
+        let mut change = change(iss, seq, sub, sync(json!(200_000), Value::Null));
+        change["productAccountDeletedAt"] = json!(time(deleted));
+        change
+    };
+    feed.answer("leaves", StatusCode::OK, start(106, "leaves", at));
+    let back = sign_in(db, signs_in, "leaves").await;
+    let again: Uuid = sql!("SELECT id FROM accounts WHERE subject='leaves'")
+        .scalar(db)
+        .await
+        .unwrap();
+    assert_ne!(again, account);
+    assert_eq!(
+        storage_of(db, iss, "leaves").await,
+        Some((Some(200_000), None))
+    );
+    assert_eq!(storage(app, &back).await["usedBytes"], "0");
+    let (_, listed_vaults) = call(app, "/v1/vaults", &back, None).await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&listed_vaults).unwrap()["vaults"],
+        json!([])
+    );
+    // Neither its old session nor the new one reaches the old vault, and
+    // an upload begun there is not taken into anything.
+    let state = format!("/v1/vaults/{vault}/state");
+    let old_key = format!("objects/09/{}", "ab".repeat(31));
+    for (as_whom, reads, stores) in [(&token, 401, 401), (&back, 404, 404)] {
+        assert_eq!(call(app, &state, as_whom, None).await.0, reads);
+        let stored = transfer::store(app, &vault, as_whom, &old_key, vec![1; 40]).await;
+        assert_eq!(stored, stores);
+    }
+    // Later changes apply to it as to any; the deletion told again, by a
+    // repeat or by them, does nothing to it.
+    let (status, _) = call(app, "/v1/vaults", &back, Some(payload(&"0e".repeat(16)))).await;
+    assert_eq!(status, 201);
+    assert_eq!(push(app, &gone(102, "leaves", at)).await, 204);
+    assert_eq!(push(app, &start(107, "leaves", at)).await, 204);
+    assert_eq!(kept(db, "leaves").await, Some(107));
+    assert_eq!(rows_of(db, again).await, 5);
+    // Deleted a second time.
+    let second = now_ms() + 1000;
+    assert_eq!(push(app, &gone(108, "leaves", second)).await, 204);
+    assert_eq!(rows_of(db, again).await, 0);
+    assert_eq!(call(app, "/v1/vaults", &back, None).await.0, 401);
+
+    // Back before the word of the deletion came (a hook lost): the answer
+    // to the question at the sign-in brings it, and the old account goes
+    // before the new one is made.
+    let (hers, _) = full_life(db, app, iss, signs_in, 120, "quick").await;
+    let old: Uuid = sql!("SELECT id FROM accounts WHERE subject='quick'")
+        .scalar(db)
+        .await
+        .unwrap();
+    feed.answer("quick", StatusCode::OK, start(122, "quick", at));
+    let anew = sign_in(db, signs_in, "quick").await;
+    assert_eq!(rows_of(db, old).await, 0);
+    assert_eq!(call(app, "/v1/vaults", &hers, None).await.0, 401);
+    assert_eq!(call(app, "/v1/vaults", &anew, None).await.0, 200);
+    assert_eq!(push(app, &gone(121, "quick", at)).await, 204);
+    assert_eq!(call(app, "/v1/vaults", &anew, None).await.0, 200);
+    due().await;
+    clear(server).await.unwrap();
+
+    // Read by a server from before deletions as a change without
+    // entitlements: the feed says it again, at the same seq.
+    assert_eq!(push(app, &change(iss, 130, "stays", json!([]))).await, 204);
+    assert_eq!(call(app, "/v1/vaults", &other, None).await.0, 200);
+    feed.changes.lock().unwrap().push(gone(130, "stays", at));
+    let billing = server.auth.billing().unwrap();
+    let pulled = billing.pull(db).await.unwrap();
+    assert_eq!((pulled.deleted, pulled.applied), (1, 0));
+    assert_eq!(call(app, "/v1/vaults", &other, None).await.0, 401);
+    assert_eq!(listed().await, 3);
+    assert_eq!(
+        Outcome::Deleted.to_string(),
+        "applied: the account was deleted"
+    );
+    // A time that cannot be read: refused, nothing done.
+    let mut unread = gone(131, "early", at);
+    unread["productAccountDeletedAt"] = json!("yesterday");
+    assert_eq!(push(app, &unread).await, 400);
+}
+
+fn headers_of(token: &str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+    headers
 }
 
 fn now_ms() -> i64 {

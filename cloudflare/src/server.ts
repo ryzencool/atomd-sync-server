@@ -33,10 +33,12 @@ import {
   isHex,
   json,
   jsonBody,
+  keyName,
   octets,
   parseJson,
   randomHex,
   readBody,
+  readKey,
   segment,
   sha256,
   stringify,
@@ -65,10 +67,15 @@ const DAY = 24 * HOUR;
 const PAIRING = 10 * MINUTE;
 /** Hellos at once per vault. */
 const MAX_LIVE = 5;
+/** Read keys at once per vault. */
+const MAX_KEYS = 10;
 
 type Row = Record<string, SqlStorageValue>;
 type Params = string[];
 type Handler = (req: Request, params: Params, url: URL) => Promise<Response>;
+
+/** Who reads a vault: a device signed in, or a read key (its digest). */
+type Reader = { device: string } | { key: string };
 
 /** An event socket's identity, kept with it through hibernation. */
 interface Socket {
@@ -329,12 +336,17 @@ export class SyncServer extends DurableObject<Env> {
   // ---- identity ----
 
   /** The installation an access token belongs to, while it is valid. */
-  private leaseOf(access: string): string | null {
+  private leaseOf(access: string, spend = true): string | null {
     const row = this.one(
-      "SELECT device_id FROM login_sessions WHERE access_hash=? AND access_until>?",
+      "SELECT device_id, prior_refresh_hash FROM login_sessions WHERE access_hash=? AND access_until>?",
       access,
       Date.now(),
     );
+    // The client has what the last refresh gave it: the token it refreshed
+    // with is spent now.
+    if (spend && row?.prior_refresh_hash) {
+      this.sql.exec("UPDATE login_sessions SET prior_refresh_hash=NULL WHERE access_hash=?", access);
+    }
     return row ? (row.device_id as string) : null;
   }
   /** Whether the session `access` of `device` still is (logout, rotation, expiry). */
@@ -351,6 +363,10 @@ export class SyncServer extends DurableObject<Env> {
     const access = await sha256(bearerToken(req));
     return { access, device: this.leaseOf(access) ?? fail(401) };
   }
+  /**
+   * The installation signed in. A read key is refused here: only the
+   * handlers that take one ask `reader`.
+   */
   private async device(req: Request): Promise<string> {
     return (await this.lease(req)).device;
   }
@@ -366,6 +382,44 @@ export class SyncServer extends DurableObject<Env> {
   private account(device: string): string {
     return this.accountOf(device) ?? fail(401);
   }
+
+  /** The live read key of this digest, else 401 (read_keys.rs). */
+  private keyOf(hash: string) {
+    return (
+      this.one(
+        `SELECT k.vault_id, k.account_id, k.last_used_at FROM vault_read_keys k
+         JOIN accounts a ON a.id=k.account_id
+         JOIN devices d ON d.id=k.device_id
+         JOIN vault_members m ON m.vault_id=k.vault_id AND m.account_id=k.account_id
+         JOIN vaults v ON v.id=k.vault_id
+         WHERE k.key_hash=? AND a.disabled_at IS NULL AND d.revoked_at IS NULL AND m.revoked_at IS NULL AND v.deleted_at IS NULL`,
+        hash,
+      ) ?? fail(401)
+    );
+  }
+  /** The caller of a handler that only reads a vault: a device's session, or a read key. */
+  private async reader(req: Request): Promise<Reader> {
+    const presented = readKey(req);
+    if (presented === null) return { device: await this.device(req) };
+    const key = await sha256(presented);
+    const used = this.keyOf(key).last_used_at as number | null;
+    const now = Date.now();
+    // Once an hour at most.
+    if (used === null || used <= now - HOUR) {
+      this.sql.exec("UPDATE vault_read_keys SET last_used_at=? WHERE key_hash=?", now, key);
+    }
+    return { key };
+  }
+  /**
+   * The account `reader` reads `vault` as; whether it is a member is the
+   * caller's to check. A key good for another vault finds none here.
+   */
+  private readerAccount(reader: Reader, vault: string): string {
+    if ("device" in reader) return this.account(reader.device);
+    const key = this.keyOf(reader.key);
+    if (key.vault_id !== vault) fail(404);
+    return key.account_id as string;
+  }
   private member(vault: string, account: string): boolean {
     return !!this.one(
       `SELECT 1 AS x FROM vault_members m JOIN vaults v ON v.id=m.vault_id
@@ -373,6 +427,13 @@ export class SyncServer extends DurableObject<Env> {
       vault,
       account,
     );
+  }
+
+  /** The calling device, its account a member of `vault`; else 401/404. */
+  private async memberOf(req: Request, vault: string): Promise<string> {
+    const device = await this.device(req);
+    if (!this.member(vault, this.account(device))) fail(404);
+    return device;
   }
 
   // ---- events ----
@@ -487,6 +548,8 @@ export class SyncServer extends DurableObject<Env> {
       ["/v1/vaults/:id/devices/:device/removed", { PUT: (q, p) => this.removeDevice(q, p) }],
       ["/v1/vaults/:id/heads/:device", { PUT: (q, p) => this.publish(q, p) }],
       ["/v1/vaults/:id/entries", { GET: (q, p, u) => this.entries(q, p, u) }],
+      ["/v1/vaults/:id/read-keys", { GET: (q, p) => this.readKeys(q, p), POST: (q, p) => this.createReadKey(q, p) }],
+      ["/v1/vaults/:id/read-keys/:key", { DELETE: (q, p) => this.deleteReadKey(q, p) }],
       ["/v1/vaults/:id/objects/prepare", { POST: (q, p) => this.prepare(q, p) }],
       ["/v1/vaults/:id/objects/complete", { POST: (q, p) => this.complete(q, p) }],
       ["/v1/vaults/:id/objects/download", { POST: (q, p) => this.download(q, p) }],
@@ -545,14 +608,16 @@ export class SyncServer extends DurableObject<Env> {
 
   /** What a client asks before signing in. No push key here: no pushes. */
   private async info(): Promise<Response> {
-    return json({ service: "atomd-sync", version: VERSION, signIn: "code", push: [] });
+    return json({ service: "atomd-sync", version: VERSION, signIn: "code", push: [], readKeys: true });
   }
 
   // ---- sessions (auth.rs) ----
 
   private async session(req: Request): Promise<Response> {
     if (hasQuery(req)) fail(400);
-    const device = await this.device(req);
+    // Asked by an app older than 1.19 before it saves the tokens a refresh
+    // gave it: that spends nothing.
+    const device = this.leaseOf(await sha256(bearerToken(req)), false) ?? fail(401);
     return json({ accountId: this.account(device), deviceId: device });
   }
 
@@ -642,19 +707,22 @@ export class SyncServer extends DurableObject<Env> {
     const now = Date.now();
     const { device, remaining } = this.tx(() => {
       const row = this.one(
-        "SELECT device_id FROM login_sessions WHERE refresh_hash=? AND refresh_until>?",
+        "SELECT device_id FROM login_sessions WHERE (refresh_hash=? OR prior_refresh_hash=?) AND refresh_until>?",
+        key,
         key,
         now,
       );
       const device = (row?.device_id as string) ?? fail(401);
       this.account(device);
       const renewed = this.one(
-        `UPDATE login_sessions SET access_hash=?, refresh_hash=?, access_until=min(refresh_until, ?)
-         WHERE device_id=? AND refresh_hash=? AND refresh_until>? RETURNING (refresh_until-?)/1000 AS remaining`,
+        `UPDATE login_sessions SET access_hash=?, refresh_hash=?, prior_refresh_hash=?, access_until=min(refresh_until, ?)
+         WHERE device_id=? AND (refresh_hash=? OR prior_refresh_hash=?) AND refresh_until>? RETURNING (refresh_until-?)/1000 AS remaining`,
         t.accessHash,
         t.refreshHash,
+        key,
         now + HOUR,
         device,
+        key,
         key,
         now,
         now,
@@ -774,7 +842,7 @@ export class SyncServer extends DurableObject<Env> {
     return json({ accountId: account, devices });
   }
 
-  /** Revokes an installation, never its encrypted heads, files or membership. */
+  /** Revokes an installation and the read keys it made, never its encrypted heads, files or membership. */
   private async revoke(req: Request, [raw]: Params): Promise<Response> {
     const target = pathUuid(raw);
     if (hasQuery(req)) fail(400);
@@ -801,6 +869,7 @@ export class SyncServer extends DurableObject<Env> {
         caller,
       );
       this.sql.exec("DELETE FROM login_sessions WHERE device_id=?", target);
+      this.sql.exec("DELETE FROM vault_read_keys WHERE device_id=?", target);
     });
     // Also on an idempotent retry, if the first response was lost.
     this.ended(target);
@@ -936,11 +1005,11 @@ export class SyncServer extends DurableObject<Env> {
   private async record(req: Request, [rawId, rawKey]: Params): Promise<Response> {
     const vault = pathUuid(rawId);
     const encoded = segment(rawKey);
-    const device = await this.device(req);
+    const reader = await this.reader(req);
     const keyBytes = base64url(encoded) ?? fail(400);
     const key = text(keyBytes!);
     if (key !== "format" && key !== "keys/vault.key" && key !== "gc/epoch") fail(404);
-    const user = this.account(device);
+    const user = this.readerAccount(reader, vault);
     const row =
       this.one(
         `SELECT r.data FROM vault_records r JOIN vaults v ON v.id=r.vault_id
@@ -978,6 +1047,91 @@ export class SyncServer extends DurableObject<Env> {
         vault,
       );
     });
+    return empty(204);
+  }
+
+  // ---- read keys (read_keys.rs) ----
+
+  /**
+   * Whether the installation was taken off the vault: every vault device
+   * it registered there bears a mark. One that joined again has a new one.
+   */
+  private takenOff(vault: string, device: string): boolean {
+    const n = this.one(
+      `SELECT count(r.vault_id) AS marked, count(*)-count(r.vault_id) AS live FROM vault_heads h
+       LEFT JOIN vault_removed_devices r ON r.vault_id=h.vault_id AND r.sync_device_id=h.sync_device_id
+       WHERE h.vault_id=? AND h.device_id=?`,
+      vault,
+      device,
+    )!;
+    return (n.marked as number) > 0 && n.live === 0;
+  }
+
+  /** A key for the vault, made by a member's device: the one answer that holds it. */
+  private async createReadKey(req: Request, [rawId]: Params): Promise<Response> {
+    const vault = pathUuid(rawId);
+    const input = await jsonBody(req, { name: "string" });
+    const device = await this.device(req);
+    const name = keyName(input.name);
+    const key = `atr_${randomHex(32)}`;
+    const hash = await sha256(key);
+    const id = crypto.randomUUID();
+    const now = Date.now();
+    this.tx(() => {
+      const user = this.account(device);
+      if (!this.member(vault, user)) fail(404);
+      if (this.takenOff(vault, device)) fail(403);
+      const count = this.one("SELECT count(*) AS n FROM vault_read_keys WHERE vault_id=?", vault)!.n as number;
+      if (count >= MAX_KEYS) fail(409);
+      this.sql.exec(
+        "INSERT INTO vault_read_keys(id,vault_id,account_id,device_id,key_hash,name,created_at) VALUES (?,?,?,?,?,?,?)",
+        id,
+        vault,
+        user,
+        device,
+        hash,
+        name,
+        now,
+      );
+    });
+    return json({ id, key, name, createdAt: String(now) }, 201);
+  }
+
+  private async readKeys(req: Request, [rawId]: Params): Promise<Response> {
+    const vault = pathUuid(rawId);
+    const current = await this.memberOf(req, vault);
+    const rows = this.all(
+      "SELECT id, device_id, name, created_at, last_used_at FROM vault_read_keys WHERE vault_id=? ORDER BY created_at, id",
+      vault,
+    );
+    // No installation has a name here: the vault devices it registered do,
+    // in their sealed records.
+    const runs = this.all(
+      `SELECT device_id, sync_device_id FROM vault_heads
+       WHERE vault_id=? AND device_id IS NOT NULL ORDER BY sync_device_id`,
+      vault,
+    );
+    return json({
+      keys: rows.map((r) => ({
+        id: r.id,
+        name: r.name,
+        createdAt: String(r.created_at),
+        lastUsedAt: r.last_used_at === null ? null : String(r.last_used_at),
+        device: {
+          id: r.device_id,
+          current: r.device_id === current,
+          syncDevices: runs.filter((h) => h.device_id === r.device_id).map((h) => h.sync_device_id),
+        },
+      })),
+    });
+  }
+
+  /** The key ends here; one that is not there is gone already. */
+  private async deleteReadKey(req: Request, [rawId, rawKey]: Params): Promise<Response> {
+    const vault = pathUuid(rawId);
+    const id = pathUuid(rawKey);
+    await this.memberOf(req, vault);
+    this.sql.exec("DELETE FROM vault_read_keys WHERE id=? AND vault_id=?", id, vault);
     return empty(204);
   }
 
@@ -1122,7 +1276,7 @@ export class SyncServer extends DurableObject<Env> {
 
   private async state(req: Request, [rawId]: Params): Promise<Response> {
     const vault = pathUuid(rawId);
-    const user = this.account(await this.device(req));
+    const user = this.readerAccount(await this.reader(req), vault);
     const v =
       this.one(
         `SELECT v.revision, v.key_epoch FROM vaults v JOIN vault_members m ON m.vault_id=v.id
@@ -1191,6 +1345,17 @@ export class SyncServer extends DurableObject<Env> {
         buf(body),
         Date.now(),
       ).length;
+      // The keys to this vault made by the installation that registered it
+      // end, unless it marks itself. Also when the mark was there: its first
+      // may be the device's own.
+      this.sql.exec(
+        `DELETE FROM vault_read_keys WHERE vault_id=? AND device_id<>? AND device_id IN
+         (SELECT device_id FROM vault_heads WHERE vault_id=? AND sync_device_id=?)`,
+        vault,
+        device,
+        vault,
+        id,
+      );
       return { ...this.writeFinish(vault, w.revision, added > 0), version: 0 };
     });
   }
@@ -1229,13 +1394,6 @@ export class SyncServer extends DurableObject<Env> {
 
   // ---- pairings (pairings.rs) ----
 
-  /** The calling device, its account a member of `vault`; else 401/404. */
-  private async pairingMember(req: Request, vault: string): Promise<string> {
-    const device = await this.device(req);
-    if (!this.member(vault, this.account(device))) fail(404);
-    return device;
-  }
-
   private sized(body: Uint8Array, max: number) {
     if (body.length === 0 || body.length > max) fail(400);
   }
@@ -1246,7 +1404,7 @@ export class SyncServer extends DurableObject<Env> {
     const body = await readBody(req, BODY_LIMIT);
     if (!isHex(id, 32)) fail(400);
     this.sized(body, 1024);
-    const device = await this.pairingMember(req, vault);
+    const device = await this.memberOf(req, vault);
     const now = Date.now();
     const made = this.tx(() => {
       // Gone ones, and this device's earlier ones (it shows one code at a time).
@@ -1277,7 +1435,7 @@ export class SyncServer extends DurableObject<Env> {
 
   private async waiting(req: Request, [rawId]: Params): Promise<Response> {
     const vault = pathUuid(rawId);
-    const device = await this.pairingMember(req, vault);
+    const device = await this.memberOf(req, vault);
     const rows = this.all(
       `SELECT id, hello FROM vault_pairings WHERE vault_id=? AND device_id<>? AND answer IS NULL
        AND created_at > ? ORDER BY created_at DESC LIMIT ?`,
@@ -1294,7 +1452,7 @@ export class SyncServer extends DurableObject<Env> {
     const id = segment(rawPairing);
     const body = await readBody(req, BODY_LIMIT);
     this.sized(body, 4096);
-    const device = await this.pairingMember(req, vault);
+    const device = await this.memberOf(req, vault);
     // Once, by another device than the one being added, while it waits.
     const n = this.all(
       `UPDATE vault_pairings SET answer=?, answered_by=?
@@ -1312,7 +1470,7 @@ export class SyncServer extends DurableObject<Env> {
   private async answerOf(req: Request, [rawId, rawPairing]: Params): Promise<Response> {
     const vault = pathUuid(rawId);
     const id = segment(rawPairing);
-    const device = await this.pairingMember(req, vault);
+    const device = await this.memberOf(req, vault);
     const row = this.one(
       "SELECT answer FROM vault_pairings WHERE vault_id=? AND id=? AND device_id=?",
       vault,
@@ -1329,7 +1487,7 @@ export class SyncServer extends DurableObject<Env> {
     const id = segment(rawPairing);
     const body = await readBody(req, BODY_LIMIT);
     this.sized(body, 1024);
-    const device = await this.pairingMember(req, vault);
+    const device = await this.memberOf(req, vault);
     const n = this.all(
       `UPDATE vault_pairings SET done=?
        WHERE vault_id=? AND id=? AND device_id=? AND answer IS NOT NULL AND done IS NULL RETURNING 1 AS x`,
@@ -1344,7 +1502,7 @@ export class SyncServer extends DurableObject<Env> {
   private async finishOf(req: Request, [rawId, rawPairing]: Params): Promise<Response> {
     const vault = pathUuid(rawId);
     const id = segment(rawPairing);
-    const device = await this.pairingMember(req, vault);
+    const device = await this.memberOf(req, vault);
     const row = this.one(
       "SELECT done FROM vault_pairings WHERE vault_id=? AND id=? AND answered_by=?",
       vault,
@@ -1359,7 +1517,7 @@ export class SyncServer extends DurableObject<Env> {
   private async closePairing(req: Request, [rawId, rawPairing]: Params): Promise<Response> {
     const vault = pathUuid(rawId);
     const id = segment(rawPairing);
-    const device = await this.pairingMember(req, vault);
+    const device = await this.memberOf(req, vault);
     this.sql.exec(
       "DELETE FROM vault_pairings WHERE vault_id=? AND id=? AND (device_id=? OR answered_by=?)",
       vault,
@@ -1372,8 +1530,8 @@ export class SyncServer extends DurableObject<Env> {
 
   // ---- objects (objects.rs): admitted here; their bytes go between the devices and R2 (index.ts) ----
 
-  /** The vault's payer, the device's account a member (who may write). */
-  private access(device: string, vault: string, write: boolean): string {
+  /** The vault's payer; the device's account may write to it. */
+  private writing(device: string, vault: string): string {
     const user = this.account(device);
     const row =
       this.one(
@@ -1382,8 +1540,13 @@ export class SyncServer extends DurableObject<Env> {
         vault,
         user,
       ) ?? fail(404);
-    if (write && row.role !== "owner" && row.role !== "editor") fail(403);
+    if (row.role !== "owner" && row.role !== "editor") fail(403);
     return row.billing_account_id as string;
+  }
+
+  /** `reader` may read the vault; else 401/404. */
+  private reading(reader: Reader, vault: string) {
+    if (!this.member(vault, this.readerAccount(reader, vault))) fail(404);
   }
 
   /** The billing row exists (the Rust server locks it here). */
@@ -1490,7 +1653,7 @@ export class SyncServer extends DurableObject<Env> {
     type Admitted = { key: string; size: number } & ({ existing: true } | { upload: string } | { refused: number });
     let released: string[] = [];
     const admitted = this.tx((): Admitted[] | null => {
-      const payer = this.access(device, vault, true);
+      const payer = this.writing(device, vault);
       this.budget(payer);
       released = this.release(payer);
       const active = this.one(
@@ -1565,7 +1728,7 @@ export class SyncServer extends DurableObject<Env> {
     const device = await this.device(req);
     checkBatch(uploads.map((u) => u.key));
     // What each upload is.
-    this.access(device, vault, true);
+    this.writing(device, vault);
     type Outcome = { ready: true } | { measure: number } | { landed: number } | { failed: number };
     let now = Date.now();
     const outcomes: Outcome[] = uploads.map((u) => {
@@ -1603,7 +1766,7 @@ export class SyncServer extends DurableObject<Env> {
     if (outcomes.some((o) => "landed" in o)) {
       now = Date.now();
       this.tx(() => {
-        const payer = this.access(device, vault, true);
+        const payer = this.writing(device, vault);
         this.budget(payer);
         uploads.forEach((u, i) => {
           const o = outcomes[i];
@@ -1666,9 +1829,9 @@ export class SyncServer extends DurableObject<Env> {
   private async download(req: Request, [rawId]: Params): Promise<Response> {
     const vault = pathUuid(rawId);
     const keys = await batchBody(req, "keys", (v) => (typeof v === "string" ? v : null));
-    const device = await this.device(req);
+    const reader = await this.reader(req);
     checkBatch(keys);
-    this.access(device, vault, false);
+    this.reading(reader, vault);
     const rows = keys.map((key) =>
       this.one(
         "SELECT upload_id, size_bytes FROM storage_objects WHERE vault_id=? AND object_key=? AND status='ready'",
@@ -1713,7 +1876,7 @@ export class SyncServer extends DurableObject<Env> {
       else cursor = v;
     }
     if (prefix === null) fail(400);
-    const device = await this.device(req);
+    const reader = await this.reader(req);
     const p = prefix!;
     if (
       p !== "objects/" &&
@@ -1731,7 +1894,7 @@ export class SyncServer extends DurableObject<Env> {
       if (key === null || !key.startsWith(p) || !validObjectKey(key)) fail(400);
       after = key!;
     }
-    this.access(device, vault, false);
+    this.reading(reader, vault);
     const rows = this.all(
       `SELECT object_key, size_bytes, completed_at FROM storage_objects
        WHERE vault_id=? AND status='ready' AND substr(object_key,1,length(?))=? AND object_key>?

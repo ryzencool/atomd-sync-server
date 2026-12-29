@@ -1,14 +1,17 @@
 mod auth;
 mod billing;
 mod db;
+mod deletion;
 mod devices;
 mod events;
 mod heads;
+mod limits;
 mod migrate;
 mod objects;
 mod oidc;
 mod pairings;
 mod push;
+mod read_keys;
 mod storage;
 mod usage;
 mod vaults;
@@ -33,7 +36,7 @@ struct App {
     push: Option<push::Push>,
     db: Db,
     storage: storage::Storage,
-    /// How long the URLs for objects' bytes stay valid.
+    /// How long the URLs for objects' bytes stay valid, and how much a day.
     transfer: objects::Transfer,
     auth: Arc<auth::Auth>,
 }
@@ -44,6 +47,8 @@ fn unavailable(_: sqlx::Error) -> StatusCode {
 }
 
 impl App {
+    /// The installation signed in. A read key is refused here: only the
+    /// handlers that take one ask `reader` (read_keys.rs).
     async fn device(&self, headers: &HeaderMap) -> Result<Uuid> {
         Ok(self.auth.lease(&self.db, headers).await?.device)
     }
@@ -177,12 +182,14 @@ async fn ready(State(app): State<App>) -> Result<StatusCode> {
          AND NOT EXISTS (
             SELECT FROM unnest(ARRAY['accounts','devices','vaults','vault_members',
                 'vault_records','vault_heads','storage_accounts','storage_objects',
-                'vault_removed_devices','vault_pairings','login_codes']) t
+                'vault_removed_devices','vault_pairings','login_codes','removed_uploads',
+                'vault_read_keys','download_days']) t
             WHERE to_regclass(t) IS NULL)",
         sqlite: "SELECT EXISTS (SELECT 1 FROM pragma_table_info('vault_heads') WHERE name='key_epoch')
          AND (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('accounts',
             'devices','vaults','vault_members','vault_records','vault_heads','storage_accounts',
-            'storage_objects','vault_removed_devices','vault_pairings','login_codes')) = 11",
+            'storage_objects','vault_removed_devices','vault_pairings','login_codes',
+            'removed_uploads','vault_read_keys','download_days')) = 14",
     )
     .scalar(&app.db)
     .await
@@ -204,7 +211,7 @@ async fn session(
     if uri.query().is_some() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let device = app.device(&headers).await?;
+    let device = app.auth.peek(&app.db, &headers).await?.device;
     let mut conn = app.db.acquire().await.map_err(unavailable)?;
     let account = vaults::account(&mut conn, device).await?;
     Ok(axum::Json(
@@ -225,6 +232,7 @@ async fn info(State(app): State<App>) -> axum::Json<serde_json::Value> {
         "version": env!("CARGO_PKG_VERSION"),
         "signIn": sign_in,
         "push": if app.push.is_some() { vec!["apns"] } else { vec![] },
+        "readKeys": true,
     }))
 }
 
@@ -275,6 +283,11 @@ fn router(app: App) -> Router {
         )
         .route("/v1/vaults/{id}/heads/{device}", put(heads::publish))
         .route("/v1/vaults/{id}/entries", get(objects::entries))
+        .route(
+            "/v1/vaults/{id}/read-keys",
+            get(read_keys::list).post(read_keys::create),
+        )
+        .route("/v1/vaults/{id}/read-keys/{key}", delete(read_keys::delete))
         .layer(DefaultBodyLimit::max(32768));
     // Only with billing on; no session: the signature is the proof.
     if app.auth.billing().is_some() {
@@ -331,6 +344,11 @@ ENVIRONMENT
       aliyuncs.com, else if-none-match)
     ATOMD_GRANT_SECONDS  how long a device's URL to upload or download a file works
                          (default 900)
+    ATOMD_DEVICE_DOWNLOADS, ATOMD_KEY_DOWNLOADS
+                         bytes that may be downloaded in a day (UTC) by an account's
+                         devices together, and by a vault's read keys together (default:
+                         no limit); more when that many times what is stored is more:
+      ATOMD_DEVICE_DOWNLOADS_TIMES (default 10), ATOMD_KEY_DOWNLOADS_TIMES (default 5)
     ATOMD_LISTEN         address to listen on (default 127.0.0.1:8787)
     ATOMD_QUOTA          bytes each new account may store (default: no limit)
     ATOMD_SIGN_IN        code (default) or dino
@@ -361,25 +379,47 @@ fn bytes(var: &str) -> std::result::Result<Option<i64>, Box<dyn std::error::Erro
     }
 }
 
-/// `ATOMD_GRANT_SECONDS`: 1 to 3600, default 900.
+/// `var`, a day's downloads in bytes, and `<var>_TIMES`; unset: no limit.
+fn limit(
+    var: &str,
+    times: i64,
+) -> std::result::Result<Option<limits::Limit>, Box<dyn std::error::Error>> {
+    let times_var = format!("{var}_TIMES");
+    let given = bytes(&times_var)
+        .ok()
+        .filter(|n| n.is_none_or(|n| n <= limits::MOST_TIMES))
+        .ok_or(format!("{times_var}: 0 to {}", limits::MOST_TIMES))?;
+    match bytes(var)? {
+        Some(0) => Err(format!("{var}: more than 0; unset it for no limit").into()),
+        Some(floor) => Ok(Some(limits::Limit {
+            floor,
+            times: given.unwrap_or(times),
+        })),
+        None if given.is_some() => Err(format!("{times_var}: set {var} too").into()),
+        None => Ok(None),
+    }
+}
+
+/// `ATOMD_GRANT_SECONDS`, 1 to 3600, default 900; and the day's limits.
 fn transfer_from_env() -> std::result::Result<objects::Transfer, Box<dyn std::error::Error>> {
-    match env::var("ATOMD_GRANT_SECONDS")
+    let mut transfer = objects::Transfer::DEFAULT;
+    if let Some(v) = env::var("ATOMD_GRANT_SECONDS")
         .ok()
         .filter(|v| !v.trim().is_empty())
     {
-        None => Ok(objects::Transfer::DEFAULT),
-        Some(v) => {
-            let seconds = v
-                .trim()
-                .parse::<u64>()
-                .ok()
-                .filter(|s| (1..=3600).contains(s))
-                .ok_or("ATOMD_GRANT_SECONDS: 1 to 3600")?;
-            Ok(objects::Transfer {
-                grant: Duration::from_secs(seconds),
-            })
-        }
+        let seconds = v
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|s| (1..=3600).contains(s))
+            .ok_or("ATOMD_GRANT_SECONDS: 1 to 3600")?;
+        transfer.grant = Duration::from_secs(seconds);
     }
+    transfer.limits = limits::Limits {
+        devices: limit("ATOMD_DEVICE_DOWNLOADS", 10)?,
+        keys: limit("ATOMD_KEY_DOWNLOADS", 5)?,
+    };
+    Ok(transfer)
 }
 
 /// How devices sign in: a local test adapter, Dino ID, or one-time codes.
@@ -492,7 +532,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     }
     let mut routes = Router::new().route("/healthz", get(async || "ok\n"));
     if let Some(database) = database {
-        let auth = auth_from_env()?;
+        let auth = Arc::new(auth_from_env()?);
         let transfer = transfer_from_env()?;
         let db = database.connect().await?;
         let applied = migrate::run(&db).await?;
@@ -522,7 +562,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
                  accounts are asked about.",
                 billing.product()
             );
-            billing::reconcile(billing.clone(), db.clone());
+            billing::reconcile(auth.clone(), billing.clone(), db.clone());
         }
         let app = App {
             events: events::Hub::default(),
@@ -530,7 +570,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             storage,
             transfer,
             db,
-            auth: Arc::new(auth),
+            auth,
         };
         // Reservations that ran out go back; what their uploads left goes.
         let sweeper = app.clone();
@@ -541,6 +581,29 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 objects::sweep(&sweeper).await;
             }
         });
+        // The files of deleted accounts go, a restart or not.
+        let clearer = app.clone();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(deletion::EVERY);
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                every.tick().await;
+                if deletion::clear(&clearer).await.is_err() {
+                    eprintln!("storage: files to remove: the database is unavailable");
+                }
+            }
+        });
+        if transfer.limits.any() {
+            let db = app.db.clone();
+            tokio::spawn(async move {
+                let mut every = tokio::time::interval(limits::CLEAN_EVERY);
+                loop {
+                    every.tick().await;
+                    // An outage: the next hour's removes them.
+                    let _ = limits::clean(&db).await;
+                }
+            });
+        }
         routes = routes.merge(router(app));
     } else {
         routes = routes.route("/readyz", get(async || StatusCode::SERVICE_UNAVAILABLE));

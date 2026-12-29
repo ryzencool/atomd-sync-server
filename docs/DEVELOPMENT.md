@@ -1,6 +1,6 @@
 # 开发说明
 
-给想读代码、改代码或排查问题的人。部署看 [SELF-HOSTING.md](../SELF-HOSTING.md)；接口细节看 [protocol-v1.md](../protocol-v1.md)；只有官方服务用到的部分（Dino ID 登录、按权益定额度、Apple 推送）在 [OFFICIAL.md](OFFICIAL.md)，自部署不用看。
+给想读代码、改代码或排查问题的人。部署看 [SELF-HOSTING.md](../SELF-HOSTING.md)；接口细节看 [protocol-v1.md](../protocol-v1.md)；只有官方服务用到的部分（Dino ID 登录、按权益定额度、Apple 推送、每天的下载上限）在 [OFFICIAL.md](OFFICIAL.md)，自部署不用看。
 
 ## 运行
 
@@ -25,7 +25,7 @@ cargo run --locked
 
 子命令：`atomd-sync-server migrate` 只升级数据库；`atomd-sync-server invite [--days N]` 打印一个新账号的邀请码（默认 7 天有效）；`--help`、`--version`。
 
-公开接口 `GET /v1/info` 返回 `{service:"atomd-sync", version, signIn}`，App 连接前用它确认对方是 atomd 同步服务、用哪种方式登录。`/healthz` 总是 200；`/readyz` 在数据库可用且表齐全时 204。
+公开接口 `GET /v1/info` 返回 `{service:"atomd-sync", version, signIn, push, readKeys}`，App 连接前用它确认对方是 atomd 同步服务、用哪种方式登录。`/healthz` 总是 200；`/readyz` 在数据库可用且表齐全时 204。
 
 ## 登录
 
@@ -40,8 +40,12 @@ cargo run --locked
 
 两种方式兑换后都一样：给出的设备仍属该账号且未撤销时沿用（库的 Head 绑定在设备上），否则新建设备；返回 `{accessToken, expiresIn, refreshToken, refreshExpiresIn}`。
 1. 资源接口和 WebSocket 只用 `accessToken`（最长一小时）。每次访问都复核账号、设备和资源权限。库里只存令牌摘要。
-2. `POST /v1/session/refresh` 只接受 `Authorization: Bearer <刷新凭证>`（自首次登录起最长 30 天）。原子替换两份凭证；并发续期只有一份成功，另一方 401。旧访问令牌和旧 WebSocket 失效。
+2. `POST /v1/session/refresh` 只接受 `Authorization: Bearer <刷新凭证>`（自首次登录起最长 30 天）。原子替换两份凭证；旧刷新凭证保留到新的访问凭证第一次被用到（`prior_refresh_hash`），此前可再续一次，只有最后一次给出的有效。旧访问令牌和旧 WebSocket 失效。
 3. `DELETE /v1/session` 撤销本次登录的两份凭证，并通知它的 WebSocket 关闭；不删设备，也不影响其他登录。
+
+**只读钥匙**（`src/read_keys.rs`）不是登录：只有调用 `App::reader` 的四个读接口认它，其余接口用 `App::device`，一律 401。新接口默认就不认；测试从路由表里取出所有路径，用钥匙逐个试一遍。接口见 [protocol-v1.md](../protocol-v1.md)「只读钥匙」。
+
+**每天的下载上限**（`src/limits.rs`）默认关闭，见 [OFFICIAL.md](OFFICIAL.md)。计数是下载事务里的最后一条语句，同一份上限的请求只在这一条到提交之间互相等待；之后不要再加别的查询。
 
 ## 两种数据库
 

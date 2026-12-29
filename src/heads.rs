@@ -236,7 +236,7 @@ pub(super) async fn state(
     Path(vault): Path<Uuid>,
     headers: HeaderMap,
 ) -> Result<Response> {
-    let device = app.device(&headers).await?;
+    let reader = app.reader(&headers).await?;
     let mut tx = app.db.begin().await.map_err(unavailable)?;
     // One snapshot for the revision and the heads. SQLite's transaction
     // is one already: nothing writes while it reads.
@@ -246,7 +246,7 @@ pub(super) async fn state(
             .await
             .map_err(unavailable)?;
     }
-    let user = account(&mut tx, device).await?;
+    let user = reader.account(&mut tx, vault).await?;
     let (revision, epoch): (i64, i32) = sql!(
         "SELECT v.revision,v.key_epoch FROM vaults v JOIN vault_members m ON m.vault_id=v.id
         WHERE v.id=$1 AND m.account_id=$2 AND v.deleted_at IS NULL AND m.revoked_at IS NULL"
@@ -317,7 +317,8 @@ pub(super) async fn state(
 /// The mark that a device was removed from the vault, sealed (only its
 /// devices read it, with the heads: [`state`]). The first one stands. Its
 /// record and head stay, and it need not have written here: a vault moved
-/// to this server brings the marks along.
+/// to this server brings the marks along. The read keys to this vault
+/// that the device made end.
 pub(super) async fn remove(
     State(app): State<App>,
     Path((vault, raw)): Path<(Uuid, String)>,
@@ -340,6 +341,8 @@ pub(super) async fn remove(
     .execute(&mut w.tx)
     .await
     .map_err(unavailable)?;
+    // Also when the mark was there: its first may be the device's own.
+    crate::read_keys::end_of_removed(&mut w.tx, vault, &id, device).await?;
     w.finish(new > 0, 0).await
 }
 

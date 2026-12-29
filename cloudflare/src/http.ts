@@ -361,6 +361,33 @@ export function bearerToken(req: Request): string {
   return token;
 }
 
+/**
+ * The read key the request carries; null when it carries something
+ * else, 401 when what it carries only looks like one. `bearerToken`
+ * never takes one: its tokens hold no `_`.
+ */
+export function readKey(req: Request): string | null {
+  const value = req.headers.get("authorization");
+  if (value === null || !value.startsWith("Bearer atr_")) return null;
+  const key = value.slice(7);
+  return /^atr_[0-9a-f]{64}$/.test(key) ? key : fail(401);
+}
+
+const SPACE = /^\p{White_Space}$/u;
+
+/**
+ * A read key's name: 1 to 64 characters, the space around them aside
+ * (Unicode's, as Rust's `trim`); else 400. No NUL (PostgreSQL's text
+ * holds none) and no half of a surrogate pair (serde reads none).
+ */
+export function keyName(raw: string): string {
+  const chars = [...raw];
+  while (chars.length > 0 && SPACE.test(chars[chars.length - 1])) chars.pop();
+  const from = chars.findIndex((c) => !SPACE.test(c));
+  if (from < 0 || chars.length - from > 64 || /[\0\p{Cs}]/u.test(raw)) fail(400);
+  return chars.slice(from).join("");
+}
+
 /** `objects/<2 hex>/<62 hex>`, `packs/<32 hex>` or `packs/<32 hex>.idx`. */
 export function validObjectKey(key: string): boolean {
   if (key.startsWith("objects/")) {

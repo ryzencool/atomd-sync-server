@@ -188,13 +188,13 @@ pub(super) async fn record(
     headers: HeaderMap,
     Path((id, key)): Path<(Uuid, String)>,
 ) -> Result<Vec<u8>> {
-    let device = app.device(&headers).await?;
+    let reader = app.reader(&headers).await?;
     let key = URL_SAFE_NO_PAD.decode(key).map_err(|_| BAD)?;
     if !matches!(key.as_slice(), b"format" | b"keys/vault.key" | b"gc/epoch") {
         return Err(StatusCode::NOT_FOUND);
     }
     let mut tx = app.db.begin().await.map_err(unavailable)?;
-    let user = account(&mut tx, device).await?;
+    let user = reader.account(&mut tx, id).await?;
     let data=sql!("SELECT r.data FROM vault_records r JOIN vaults v ON v.id=r.vault_id
         JOIN vault_members m ON m.vault_id=v.id WHERE v.id=$1 AND m.account_id=$2 AND r.record_key=$3
         AND v.deleted_at IS NULL AND m.revoked_at IS NULL")

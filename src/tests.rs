@@ -77,7 +77,7 @@ async fn isolated_vaults() {
         .connect_with(options.options([("search_path", schema.as_str())]))
         .await
         .unwrap();
-    assert_eq!(migrate::run(&Db::Pg(db.clone())).await.unwrap(), 11);
+    assert_eq!(migrate::run(&Db::Pg(db.clone())).await.unwrap(), 15);
     assert_eq!(
         migrate::run(&Db::Pg(db.clone())).await.unwrap(),
         0,
@@ -326,6 +326,20 @@ async fn isolated_vaults() {
     drop((mobile, owner, outsider));
     task.abort();
     billing::scenario(Db::Pg(db.clone()), &root).await;
+    read_keys::scenario(Db::Pg(db.clone()), &root).await;
+    limits::scenario(Db::Pg(db.clone()), &root).await;
+    // Back to the schema of 0.6.1 (CHANGELOG.md), and up again: the data stays.
+    let vaults = || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM vaults").fetch_one(&db);
+    let before = vaults().await.unwrap();
+    sqlx::raw_sql(
+        "DROP TABLE vault_read_keys, download_days;
+        DELETE FROM schema_migrations WHERE version IN (14, 15);",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    assert_eq!(migrate::run(&Db::Pg(db.clone())).await.unwrap(), 2);
+    assert_eq!(vaults().await.unwrap(), before);
     db.close().await;
     std::fs::remove_dir_all(root).unwrap();
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
@@ -814,15 +828,30 @@ async fn check_exchange(db: &PgPool, root: &Path, alice: Uuid, bob: Uuid) {
         .0,
         400
     );
+    // The answer lost, or asked twice: again with the same token, and only
+    // what the last one gave is good.
     let (a, b) = tokio::join!(
         call(&app, refresh, old, Some(json!({}))),
         call(&peer, refresh, old, Some(json!({})))
     );
-    let (ok, bad) = if a.0 == 200 { (a, b) } else { (b, a) };
-    assert_eq!((ok.0, bad.0), (200, 401));
+    assert_eq!((a.0, b.0), (200, 200));
+    let ok = call(&app, refresh, old, Some(json!({}))).await;
+    assert_eq!(ok.0, 200);
     let rotated: Value = serde_json::from_slice(&ok.1).unwrap();
     assert_ne!(rotated["refreshToken"], old);
     assert_ne!(rotated["accessToken"], token);
+    for lost in [&a.1, &b.1] {
+        let lost: Value = serde_json::from_slice(lost).unwrap();
+        for (path, token, body) in [
+            (session, &lost["accessToken"], None),
+            (refresh, &lost["refreshToken"], Some(json!({}))),
+        ] {
+            assert_eq!(call(&app, path, token.as_str().unwrap(), body).await.0, 401);
+        }
+    }
+    // Once the new ones are used, the old one is spent.
+    let used = rotated["accessToken"].as_str().unwrap();
+    assert_eq!(call(&app, "/v1/devices", used, None).await.0, 200);
     assert_eq!(call(&app, refresh, old, Some(json!({}))).await.0, 401);
     assert_eq!(call(&app, session, token, None).await.0, 401);
     assert!(matches!(
@@ -1078,5 +1107,7 @@ async fn check_device_revocation(db: &PgPool, root: &Path, outsider: Uuid) {
 }
 
 mod billing;
+mod limits;
+mod read_keys;
 mod sqlite;
 mod transfer;

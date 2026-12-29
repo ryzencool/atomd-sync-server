@@ -38,6 +38,22 @@ const POSTGRES: &[(i32, &str)] = &[
         11,
         include_str!("../migrations/postgres/0011_removed_devices.sql"),
     ),
+    (
+        12,
+        include_str!("../migrations/postgres/0012_account_deletion.sql"),
+    ),
+    (
+        13,
+        include_str!("../migrations/postgres/0013_refresh_again.sql"),
+    ),
+    (
+        14,
+        include_str!("../migrations/postgres/0014_read_keys.sql"),
+    ),
+    (
+        15,
+        include_str!("../migrations/postgres/0015_download_days.sql"),
+    ),
 ];
 
 const SQLITE: &[(i32, &str)] = &[
@@ -55,6 +71,19 @@ const SQLITE: &[(i32, &str)] = &[
     (
         6,
         include_str!("../migrations/sqlite/0006_removed_devices.sql"),
+    ),
+    (
+        7,
+        include_str!("../migrations/sqlite/0007_account_deletion.sql"),
+    ),
+    (
+        8,
+        include_str!("../migrations/sqlite/0008_refresh_again.sql"),
+    ),
+    (9, include_str!("../migrations/sqlite/0009_read_keys.sql")),
+    (
+        10,
+        include_str!("../migrations/sqlite/0010_download_days.sql"),
     ),
 ];
 

@@ -2,7 +2,7 @@
 //! (atomd Sync), or a local test adapter proves who signs in; the service
 //! then issues its own installation session.
 use crate::db::{Db, On, Tx, sql};
-use crate::{App, Result, unavailable};
+use crate::{App, Result, oidc::Verified, unavailable};
 use axum::{
     Json,
     extract::State,
@@ -132,7 +132,7 @@ pub(super) enum Quota {
     /// Only from the account's entitlements in Dino ID (atomd Sync).
     Billing(std::sync::Arc<crate::billing::Billing>),
 }
-fn digest(value: &str) -> Key {
+pub(super) fn digest(value: &str) -> Key {
     Sha256::digest(value.as_bytes()).into()
 }
 fn bearer(headers: &HeaderMap) -> Result<Key> {
@@ -353,18 +353,35 @@ impl Auth {
         }
         tx.commit().await
     }
+    /// The caller's session. Its last refresh token is spent from here on:
+    /// the client has what it was given for it.
     pub async fn lease(&self, db: &Db, headers: &HeaderMap) -> Result<Lease> {
+        self.session(db, headers, true).await
+    }
+    /// The caller's session, for an answer of who it is: an app older than
+    /// 1.19 asks that before it saves the tokens a refresh gave it.
+    pub async fn peek(&self, db: &Db, headers: &HeaderMap) -> Result<Lease> {
+        self.session(db, headers, false).await
+    }
+    async fn session(&self, db: &Db, headers: &HeaderMap, spend: bool) -> Result<Lease> {
         let key = bearer(headers)?;
         if self.persistent() {
-            let device = sql!(
-                "SELECT device_id FROM login_sessions
+            let (device, renewed): (Uuid, bool) = sql!(
+                "SELECT device_id, prior_refresh_hash IS NOT NULL FROM login_sessions
                 WHERE access_hash=$1 AND access_until>clock_timestamp()"
             )
             .bind(key.as_slice())
-            .scalar_optional(db)
+            .fetch_optional(db)
             .await
             .map_err(unavailable)?
             .ok_or(S::UNAUTHORIZED)?;
+            if renewed && spend {
+                sql!("UPDATE login_sessions SET prior_refresh_hash=NULL WHERE access_hash=$1")
+                    .bind(key.as_slice())
+                    .execute(db)
+                    .await
+                    .map_err(unavailable)?;
+            }
             return Ok(Lease {
                 device,
                 proof: Proof::Session(key, self.ended.subscribe()),
@@ -443,7 +460,7 @@ pub(super) async fn exchange(
             return Ok(result);
         }
         let verified = dino.issuer.verify(&headers).await?;
-        let (mut tx, device) = signed_in(&app.db, dino, &verified.subject, input.device).await?;
+        let (mut tx, device) = signed_in(&app.db, dino, &verified, input.device).await?;
         let result = open_session(&mut tx, device).await?;
         tx.commit().await.map_err(unavailable)?;
         return Ok(result);
@@ -495,21 +512,21 @@ async fn enabled(tx: &mut Tx, id: Uuid) -> Result<Uuid> {
         .ok_or(S::FORBIDDEN)
 }
 
-/// `subject` signed in with Dino ID: its device, in the transaction the
+/// `who` signed in with Dino ID: its device, in the transaction the
 /// session is to be opened in. With billing, Dino ID is first asked about
-/// an account nothing is kept of (outside the transaction: it waits for
-/// the answer five seconds at most).
+/// the account (outside the transaction: it waits for the answer five
+/// seconds at most).
 pub(super) async fn signed_in(
     db: &Db,
     dino: &Dino,
-    subject: &str,
+    who: &Verified,
     previous: Option<Uuid>,
 ) -> Result<(Tx, Uuid)> {
     if let Quota::Billing(billing) = &dino.quota {
-        billing.first_sight(db, subject).await;
+        billing.before_sign_in(db, &who.subject).await;
     }
     let mut tx = db.begin().await.map_err(unavailable)?;
-    let device = provision(&mut tx, dino, subject, previous).await?;
+    let device = provision(&mut tx, dino, who, previous).await?;
     Ok((tx, device))
 }
 
@@ -520,14 +537,24 @@ pub(super) async fn signed_in(
 async fn provision(
     tx: &mut Tx,
     dino: &Dino,
-    subject: &str,
+    who: &Verified,
     previous: Option<Uuid>,
 ) -> Result<Uuid> {
     let issuer = dino.issuer.issuer();
-    if let Quota::Billing(_) = dino.quota {
+    let subject = who.subject.as_str();
+    if let Quota::Billing(billing) = &dino.quota {
         crate::billing::lock(tx, issuer, subject)
             .await
             .map_err(unavailable)?;
+        // The account it was made for was deleted: it may still be valid
+        // for minutes, and never makes a new one.
+        if billing
+            .outlived(tx, subject, who.issued)
+            .await
+            .map_err(unavailable)?
+        {
+            return Err(S::FORBIDDEN);
+        }
     }
     let made: Option<Uuid> = sql!(
         "INSERT INTO accounts(issuer,subject) VALUES ($1,$2)
@@ -597,7 +624,7 @@ async fn open_session(tx: &mut Tx, device: Uuid) -> Result<Issued> {
     Ok(issued(access, refresh, 30 * 86400))
 }
 
-fn random_token() -> Result<String> {
+pub(super) fn random_token() -> Result<String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|_| S::SERVICE_UNAVAILABLE)?;
     Ok(hex::encode(bytes))
@@ -612,6 +639,9 @@ fn issued(access: String, refresh: String, remaining: i64) -> Issued {
     )
 }
 
+/// Renews a login. The token given stays good until the client first uses
+/// the ones it gets for it (`lease`): asked again with it, as when the answer
+/// was lost, the login is renewed again and those never used are void.
 pub(super) async fn refresh(
     State(app): State<App>,
     uri: Uri,
@@ -627,7 +657,7 @@ pub(super) async fn refresh(
     let mut tx = app.db.begin().await.map_err(unavailable)?;
     // Acquire locks in device -> session order, matching device revocation.
     let device = sql!(
-        "SELECT device_id FROM login_sessions WHERE refresh_hash=$1
+        "SELECT device_id FROM login_sessions WHERE (refresh_hash=$1 OR prior_refresh_hash=$1)
         AND refresh_until>clock_timestamp()"
     )
     .bind(key.as_slice())
@@ -640,9 +670,9 @@ pub(super) async fn refresh(
     let refresh = random_token()?;
     // PostgreSQL rechecks the old digest after waiting for a competing writer.
     let remaining: i64 = sql!(
-        "UPDATE login_sessions SET access_hash=$1, refresh_hash=$2,
+        "UPDATE login_sessions SET access_hash=$1, refresh_hash=$2, prior_refresh_hash=$4,
         access_until=least(refresh_until,statement_timestamp()+interval '1 hour')
-        WHERE device_id=$3 AND refresh_hash=$4 AND refresh_until>clock_timestamp()
+        WHERE device_id=$3 AND (refresh_hash=$4 OR prior_refresh_hash=$4) AND refresh_until>clock_timestamp()
         RETURNING floor(extract(epoch FROM refresh_until-clock_timestamp()))::bigint"
     )
     .bind(digest(&access).as_slice())
@@ -654,7 +684,7 @@ pub(super) async fn refresh(
     .map_err(unavailable)?
     .filter(|n: &i64| *n > 0)
     .ok_or(S::UNAUTHORIZED)?;
-    notify_ended(&mut tx, device).await?;
+    notify_ended(&mut tx, device).await.map_err(unavailable)?;
     tx.commit().await.map_err(unavailable)?;
     // The old access token's event stream ends; the new one's goes on.
     app.auth.ended(device);
@@ -678,7 +708,7 @@ pub(super) async fn logout(State(app): State<App>, uri: Uri, headers: HeaderMap)
         .map_err(unavailable)?;
         let device = deleted.ok_or(S::UNAUTHORIZED)?;
         crate::push::drop_device(&mut tx, device).await?;
-        notify_ended(&mut tx, device).await?;
+        notify_ended(&mut tx, device).await.map_err(unavailable)?;
         tx.commit().await.map_err(unavailable)?;
         app.auth.ended(device);
         return Ok(S::NO_CONTENT);
@@ -697,7 +727,8 @@ const ENDED_CHANNEL: &str = "atomd_session_ended";
 
 /// Tells every instance, once `tx` commits, that a session of `device`
 /// ended or changed (`Auth::listen`). SQLite's one process knows already.
-pub(super) async fn notify_ended(tx: &mut Tx, device: Uuid) -> Result<()> {
+/// Nil: any may have.
+pub(super) async fn notify_ended(tx: &mut Tx, device: Uuid) -> sqlx::Result<()> {
     let Some(conn) = tx.pg() else {
         return Ok(());
     };
@@ -706,8 +737,7 @@ pub(super) async fn notify_ended(tx: &mut Tx, device: Uuid) -> Result<()> {
         .bind(device.to_string())
         .execute(conn)
         .await
-        .map_err(unavailable)?;
-    Ok(())
+        .map(drop)
 }
 
 // One-time sign-in codes: 80 random bits as 16 Crockford base32 characters,

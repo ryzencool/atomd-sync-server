@@ -2,16 +2,15 @@
 //! one's own leaves it off (no `ATOMD_DINO_PRODUCT` and the rest), and
 //! its accounts keep the storage they were made with.
 //!
-//! With billing on, storage comes only from Dino ID. The first time this
-//! server sees an account (a sign-in with nothing kept of it), it asks
-//! Dino ID for the account's entitlements; Dino ID counts that as the
-//! account's first use, grants what a first use earns (the free storage)
-//! and answers with a full snapshot, kept as below (at seq 0 when the
-//! account had no change yet: kept all the same, so it is not asked
-//! again). The sign-in waits for the answer five seconds at most; with
-//! no answer the account has no storage and is read-only, and every
-//! minute the server asks again about the accounts it has nothing of
-//! (waiting longer after each failure).
+//! With billing on, storage comes only from Dino ID. At every sign-in
+//! this server asks Dino ID for the account's entitlements; Dino ID
+//! counts the first question as the account's first use, grants what a
+//! first use earns (the free storage) and answers with a full snapshot,
+//! kept as below (at seq 0 when the account had no change yet). The
+//! sign-in waits for the answer five seconds at most; with no answer it
+//! goes by what is kept, an account of which nothing is kept has no
+//! storage and is read-only, and every minute the server asks again
+//! about those (waiting longer after each failure).
 //!
 //! Dino ID then tells this server of every change of an account's
 //! entitlements in the product, as a full snapshot of them: pushed to
@@ -21,6 +20,16 @@
 //! older one of the same account (Dino ID's `seq`), so a repeat or a
 //! late arrival changes nothing. One that comes before the account's
 //! first sign-in is kept and applied when the account is made.
+//!
+//! A person may delete their account in this product; the Dino ID stays
+//! and may come back. Everything Dino ID says about the account from then
+//! on names the time (`productAccountDeletedAt`). The first word of a
+//! later time than the one kept removes everything of the account
+//! ([`crate::deletion`]), whichever change brings it; then the change
+//! counts as any other. Tokens Dino ID issued until that time are
+//! refused: both times are Dino ID's, so no clocks are compared. The
+//! question at a sign-in is what makes sure that a person who came back
+//! before the word did starts with a new account.
 //!
 //! The sync entitlement present: the account's quota is the
 //! `params.storageBytes` of the entitlement's period that covers now
@@ -241,12 +250,28 @@ fn ms(time: &str) -> Option<i64> {
 /// One change, as pushed, as the feed lists it and as Dino ID answers
 /// about an account. Fields Dino ID may add later are passed over.
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Change {
     seq: i64,
     iss: String,
     sub: String,
     product: String,
     entitlements: Vec<Entitlement>,
+    /// ISO 8601: when the account was last deleted in this product.
+    #[serde(default)]
+    product_account_deleted_at: Option<String>,
+}
+
+impl Change {
+    /// When the account was last deleted, in milliseconds since 1970.
+    fn deleted_ms(&self) -> Result<Option<i64>, &'static str> {
+        let Some(time) = &self.product_account_deleted_at else {
+            return Ok(None);
+        };
+        ms(time)
+            .map(Some)
+            .ok_or("its productAccountDeletedAt is not an ISO 8601 time")
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -295,6 +320,8 @@ pub(crate) enum Outcome {
     Kept,
     /// Not newer than the one applied: nothing done.
     Stale,
+    /// The account was deleted: everything it had went.
+    Deleted,
 }
 impl fmt::Display for Outcome {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -302,6 +329,7 @@ impl fmt::Display for Outcome {
             Self::Applied => "applied",
             Self::Kept => "kept for the account's first sign-in",
             Self::Stale => "not newer than the one applied; nothing done",
+            Self::Deleted => "applied: the account was deleted",
         })
     }
 }
@@ -398,6 +426,7 @@ impl Billing {
         if change.seq <= 0 || change.sub.is_empty() || change.sub.len() > 255 {
             return Err("no seq or no subject");
         }
+        change.deleted_ms()?;
         self.terms(&change.entitlements, now_ms()).map(Some)
     }
 
@@ -452,10 +481,53 @@ impl Billing {
         Ok(outcome)
     }
 
-    /// Records `change` when it is newer than the one recorded for its
-    /// account, and applies it when the account exists.
+    /// Deletes what the account had if `change` names a later deletion
+    /// than the one kept; then records it when it is newer than the one
+    /// recorded, and applies it when the account exists.
+    ///
+    /// The deletion goes by its time, not by `seq`: one that never came
+    /// (a push lost, a server from before this) is made good by any word
+    /// after it.
     async fn apply(&self, tx: &mut Tx, change: &Change, terms: &Terms) -> sqlx::Result<Outcome> {
         lock(tx, &change.iss, &change.sub).await?;
+        let told = change.deleted_ms().ok().flatten();
+        let deleted = told > self.deleted_ms(tx, &change.sub).await?;
+        if deleted {
+            crate::deletion::account(tx, &change.iss, &change.sub).await?;
+        }
+        let recorded = self.record(tx, change, terms).await?;
+        if !deleted {
+            return Ok(recorded);
+        }
+        sql!(
+            "UPDATE billing_snapshots SET deleted_ms=$4
+            WHERE issuer=$1 AND subject=$2 AND product=$3"
+        )
+        .bind(&change.iss)
+        .bind(&change.sub)
+        .bind(&change.product)
+        .bind(told)
+        .execute(&mut *tx)
+        .await?;
+        Ok(Outcome::Deleted)
+    }
+
+    /// When `subject` last deleted the account, as far as known here.
+    /// The caller holds [`lock`].
+    async fn deleted_ms(&self, tx: &mut Tx, subject: &str) -> sqlx::Result<Option<i64>> {
+        let kept: Option<Option<i64>> = sql!(
+            "SELECT deleted_ms FROM billing_snapshots
+            WHERE issuer=$1 AND subject=$2 AND product=$3"
+        )
+        .bind(&self.issuer)
+        .bind(subject)
+        .bind(&self.product)
+        .scalar_optional(tx)
+        .await?;
+        Ok(kept.flatten())
+    }
+
+    async fn record(&self, tx: &mut Tx, change: &Change, terms: &Terms) -> sqlx::Result<Outcome> {
         let snapshot = serde_json::to_string(&change.entitlements).expect("entitlements serialize");
         let newer: Option<i64> = sql!(
             "INSERT INTO billing_snapshots(issuer,subject,product,seq,snapshot) VALUES ($1,$2,$3,$4,$5)
@@ -596,28 +668,28 @@ impl Billing {
         Ok(())
     }
 
-    /// Before `subject` signs in: asks Dino ID about the account when
-    /// nothing is kept of it. A failure is told in the log; the account
-    /// is read-only until [`Self::ask_pending`] gets an answer.
-    pub(crate) async fn first_sight(&self, db: &Db, subject: &str) {
-        let known: sqlx::Result<bool> = sql!(
-            "SELECT EXISTS (SELECT 1 FROM billing_snapshots
-            WHERE issuer=$1 AND subject=$2 AND product=$3)"
-        )
-        .bind(&self.issuer)
-        .bind(subject)
-        .bind(&self.product)
-        .scalar(db)
-        .await;
-        // The database down: the sign-in finds it so itself.
-        if !matches!(known, Ok(false)) {
-            return;
-        }
+    /// Whether a token Dino ID issued at `issued` (seconds since 1970) is
+    /// from before `subject` last deleted the account. A second is not
+    /// exact: one issued in the deletion's own is too. The caller holds
+    /// [`lock`].
+    pub(crate) async fn outlived(
+        &self,
+        tx: &mut Tx,
+        subject: &str,
+        issued: Option<u64>,
+    ) -> sqlx::Result<bool> {
+        let deleted = self.deleted_ms(tx, subject).await?;
+        let issued = issued.map_or(0, |s| i64::try_from(s).unwrap_or(0).saturating_mul(1000));
+        Ok(deleted.is_some_and(|deleted| issued <= deleted))
+    }
+
+    /// Asks Dino ID about the account of `subject`, who is signing in. A
+    /// failure is told in the log: the sign-in goes by what is kept, and
+    /// with nothing kept the account is read-only until
+    /// [`Self::ask_pending`] gets an answer.
+    pub(crate) async fn before_sign_in(&self, db: &Db, subject: &str) {
         if let Err(e) = self.ask(db, subject).await {
-            eprintln!(
-                "billing: asking about an account at its sign-in: {e}; \
-                 it is read-only until asked again"
-            );
+            eprintln!("billing: asking about an account at its sign-in: {e}");
         }
     }
 
@@ -649,6 +721,7 @@ impl Billing {
                 sub: subject.to_owned(),
                 product: self.product.clone(),
                 entitlements: Vec::new(),
+                product_account_deleted_at: None,
             }
         };
         if change.iss != self.issuer
@@ -658,6 +731,7 @@ impl Billing {
         {
             return Err(DinoError::Malformed("an answer about another account"));
         }
+        change.deleted_ms().map_err(DinoError::Malformed)?;
         let terms = self
             .terms(&change.entitlements, now_ms())
             .map_err(DinoError::Malformed)?;
@@ -817,6 +891,7 @@ impl Billing {
                     Outcome::Applied => tally.applied += 1,
                     Outcome::Kept => tally.kept += 1,
                     Outcome::Stale => tally.stale += 1,
+                    Outcome::Deleted => tally.deleted += 1,
                 },
             }
         }
@@ -906,6 +981,8 @@ pub(crate) struct Pulled {
     pub applied: usize,
     pub kept: usize,
     pub stale: usize,
+    /// Accounts deleted.
+    pub deleted: usize,
     /// Another product's.
     pub ignored: usize,
     /// Changes that could not be applied (each told in the log).
@@ -916,6 +993,7 @@ impl Pulled {
         self.applied += other.applied;
         self.kept += other.kept;
         self.stale += other.stale;
+        self.deleted += other.deleted;
         self.ignored += other.ignored;
         self.refused += other.refused;
     }
@@ -924,8 +1002,9 @@ impl fmt::Display for Pulled {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{} applied, {} kept for a first sign-in, {} not newer, {} of another product, {} refused",
-            self.applied, self.kept, self.stale, self.ignored, self.refused
+            "{} applied, {} kept for a first sign-in, {} not newer, {} accounts deleted, \
+             {} of another product, {} refused",
+            self.applied, self.kept, self.stale, self.deleted, self.ignored, self.refused
         )
     }
 }
@@ -971,14 +1050,17 @@ fn backoff(failures: u32, e: &DinoError) -> Duration {
 /// so instances spread out); and every minute changes the quotas due to
 /// change and asks about the accounts not asked about yet. Each waits
 /// longer after each failure.
-pub(crate) fn reconcile(billing: Arc<Billing>, db: Db) {
+pub(crate) fn reconcile(auth: Arc<crate::auth::Auth>, billing: Arc<Billing>, db: Db) {
     let (feed_billing, feed_db) = (billing.clone(), db.clone());
     tokio::spawn(async move {
         let (billing, db) = (feed_billing, feed_db);
         let mut failures = 0u32;
         loop {
             let wait = match billing.pull(&db).await {
-                Ok(_) => {
+                Ok(pulled) => {
+                    if pulled.deleted > 0 {
+                        auth.ended(Uuid::nil());
+                    }
                     failures = 0;
                     let mut jitter = [0u8; 2];
                     let _ = getrandom::fill(&mut jitter);
@@ -1064,8 +1146,18 @@ pub(crate) async fn hook(State(app): State<App>, uri: Uri, headers: HeaderMap, b
     let Ok(_turn) = billing.hooks.acquire().await else {
         return S::SERVICE_UNAVAILABLE;
     };
-    match billing.commit(&app.db, &change, &terms).await {
+    // To its end even if Dino ID hangs up meanwhile (it waits ten seconds):
+    // a large account's deletion would start over at each repeat.
+    let (applying, db) = (billing.clone(), app.db.clone());
+    let applied = tokio::spawn(async move { applying.commit(&db, &change, &terms).await }).await;
+    let Ok(applied) = applied else {
+        return S::SERVICE_UNAVAILABLE;
+    };
+    match applied {
         Ok(outcome) => {
+            if outcome == Outcome::Deleted {
+                app.auth.ended(Uuid::nil());
+            }
             eprintln!("billing: hook: change {seq} {outcome}");
             S::NO_CONTENT
         }

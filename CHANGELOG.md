@@ -2,6 +2,51 @@
 
 每个版本分两部分：**自部署**是自己部署的人要看的；**官方服务**是只在官方 atomd Sync 里开启的功能（见 [docs/OFFICIAL.md](docs/OFFICIAL.md)），自部署不设相关变量就不受影响。
 
+## 0.7.0
+
+2026-12-30。
+
+**自部署**
+
+- 新增只读钥匙：给一个程序读一个库用，比如 App 的「外部 AI 访问」。钥匙不过期，只能读，只限这一个库，随时可以删，删掉立即失效；每个库最多 10 把，服务器只存摘要。用另一台设备把做钥匙的那台设备退出登录或从库里移除时，它做的钥匙一起失效；它自己退出登录则不影响。
+- 更新时数据库在启动时自动迁移（多 `vault_read_keys` 和 `download_days` 两张表，后一张自部署不设下载上限就一直是空的），不用动手。Cloudflare 版同样支持只读钥匙。
+- 更新后不能直接换回 0.6.1，它会拒绝启动。一定要换回去时，先停下服务、备份数据库，按所用的数据库执行一行，再启动 0.6.1；只会丢掉只读钥匙：
+  - SQLite：`DROP TABLE vault_read_keys; DROP TABLE download_days; DELETE FROM schema_migrations WHERE version IN (9, 10);`
+  - PostgreSQL：`DROP TABLE vault_read_keys, download_days; DELETE FROM schema_migrations WHERE version IN (14, 15);`
+- 接口：新增 `/v1/vaults/{v}/read-keys`，`GET /v1/info` 多返回 `readKeys: true`，见 `protocol-v1.md`。
+
+**官方服务**
+
+- 新增每天的下载上限，防止泄露的只读钥匙或出错的程序跑出大笔流量费。一个账号的所有设备合算一份，一个库的所有只读钥匙另算一份，互不影响；库越大上限越高，正常使用碰不到。设 `ATOMD_DEVICE_DOWNLOADS`、`ATOMD_KEY_DOWNLOADS` 才开启，见 [docs/OFFICIAL.md](docs/OFFICIAL.md)。
+
+## 0.6.1
+
+2026-12-28。
+
+**自部署**
+
+- 修复：手机在续期登录时休眠或断网，可能没收到新凭证，下次打开就要重新登录。现在旧凭证保留到新凭证第一次被用到，没收到可以再续一次。
+- 更新时数据库在启动时自动迁移（`login_sessions` 多一列 `prior_refresh_hash`），不用动手。Cloudflare 版同样支持。
+- 更新后不能直接换回 0.6.0。一定要换回去时，先停下服务、备份数据库，再执行一行：
+  - SQLite：`DROP INDEX login_sessions_prior; ALTER TABLE login_sessions DROP COLUMN prior_refresh_hash; DELETE FROM schema_migrations WHERE version = 8;`
+  - PostgreSQL：`ALTER TABLE login_sessions DROP COLUMN prior_refresh_hash; DELETE FROM schema_migrations WHERE version = 13;`
+
+## 0.6.0
+
+2026-12-28。
+
+**自部署**
+
+- 放弃的上传如果当时删不掉（比如对象存储连不上），现在会记下来稍后再删，不再留在存储里。
+- 更新时数据库在启动时自动迁移（多一张 `removed_uploads` 表，`billing_snapshots` 多一列），不用动手。
+- 更新后不能直接换回 0.5.0，它会拒绝启动。一定要换回去时，先停下服务、备份数据库，按所用的数据库执行一行，再启动 0.5.0：
+  - SQLite：`DROP TABLE removed_uploads; ALTER TABLE billing_snapshots DROP COLUMN deleted_ms; DELETE FROM schema_migrations WHERE version = 7;`
+  - PostgreSQL：`DROP TABLE removed_uploads; ALTER TABLE billing_snapshots DROP COLUMN deleted_ms; DELETE FROM schema_migrations WHERE version = 12;`
+
+**官方服务**
+
+- 在 Dino ID 注销 atomd 账号后，删掉这个账号的库、设备、会话和存储里的文件；同一个 Dino ID 再登录是一个新的空账号。为此每次登录都向 Dino ID 问一次权益。见 [docs/OFFICIAL.md](docs/OFFICIAL.md)。换回 0.5.0 前先确认 `removed_uploads` 已经空了，否则剩下的文件不会再删。
+
 ## 0.5.0
 
 2026-12-27。

@@ -6,7 +6,7 @@
 //! hands out a URL to GET a ready one. Only committed ready rows make a
 //! file visible. No client paths reach the storage, and no bytes pass
 //! through this server unless the storage is its own disk.
-use super::{App, Result, unavailable, vaults::account};
+use super::{App, Result, limits::Limits, read_keys::Reader, unavailable, vaults::account};
 use crate::{
     db::{Tx, sql},
     storage::{self, Storage},
@@ -36,15 +36,22 @@ pub(super) const BATCH_BODY: usize = 128 << 10;
 /// Uploads measured at once by `complete`.
 const MEASURE: usize = 16;
 
-/// How long the URLs handed out stay valid.
+/// The URLs handed out.
 #[derive(Clone, Copy)]
 pub(super) struct Transfer {
+    /// How long they stay valid.
     pub grant: Duration,
+    /// How much of them a day.
+    pub limits: Limits,
 }
 
 impl Transfer {
     pub const DEFAULT: Self = Self {
         grant: Duration::from_secs(15 * 60),
+        limits: Limits {
+            devices: None,
+            keys: None,
+        },
     };
     /// A reservation outlives the last URL for it by as long again: an
     /// upload begun just before its URL ran out may still land.
@@ -88,24 +95,39 @@ fn batch<'a>(keys: impl ExactSizeIterator<Item = &'a str>) -> Result<()> {
     Ok(())
 }
 
-async fn access(app: &App, device: Uuid, vault: Uuid, write: bool) -> Result<(Tx, Uuid)> {
+/// A transaction in which the device's account may write to the vault,
+/// and who pays for it.
+async fn writing(app: &App, device: Uuid, vault: Uuid) -> Result<(Tx, Uuid)> {
     let mut tx = app.db.begin().await.map_err(unavailable)?;
     let user = account(&mut tx, device).await?;
-    let (payer, role): (Uuid, String) = sql!(
+    let (payer, role) = member(&mut tx, user, vault).await?;
+    if !matches!(role.as_str(), "owner" | "editor") {
+        return Err(S::FORBIDDEN);
+    }
+    Ok((tx, payer))
+}
+
+/// A transaction in which `reader` may read the vault.
+async fn reading(app: &App, reader: &Reader, vault: Uuid) -> Result<(Tx, Uuid)> {
+    let mut tx = app.db.begin().await.map_err(unavailable)?;
+    let user = reader.account(&mut tx, vault).await?;
+    member(&mut tx, user, vault).await?;
+    Ok((tx, user))
+}
+
+/// The vault's payer and `user`'s role in it; 404 when not a member.
+async fn member(tx: &mut Tx, user: Uuid, vault: Uuid) -> Result<(Uuid, String)> {
+    sql!(
         "SELECT v.billing_account_id,m.role FROM vaults v JOIN vault_members m ON m.vault_id=v.id
          WHERE v.id=$1 AND m.account_id=$2 AND v.deleted_at IS NULL AND m.revoked_at IS NULL
          FOR SHARE OF v,m"
     )
     .bind(vault)
     .bind(user)
-    .fetch_optional(&mut tx)
+    .fetch_optional(tx)
     .await
     .map_err(unavailable)?
-    .ok_or(S::NOT_FOUND)?;
-    if write && !matches!(role.as_str(), "owner" | "editor") {
-        return Err(S::FORBIDDEN);
-    }
-    Ok((tx, payer))
+    .ok_or(S::NOT_FOUND)
 }
 
 // All transitions lock the billing account before touching its object rows.
@@ -147,8 +169,8 @@ async fn release(tx: &mut Tx, payer: Uuid) -> Result<Vec<Uuid>> {
 /// Removes what released uploads left, after the response.
 fn forget(app: &App, ids: Vec<Uuid>) {
     if !ids.is_empty() {
-        let storage = app.storage.clone();
-        tokio::spawn(async move { storage.remove(&ids).await });
+        let app = app.clone();
+        tokio::spawn(async move { crate::deletion::discard(&app, &ids).await });
     }
 }
 
@@ -177,7 +199,7 @@ pub(super) async fn sweep(app: &App) {
         }
         .await;
         if let Ok(ids) = released {
-            app.storage.remove(&ids).await;
+            crate::deletion::discard(app, &ids).await;
         }
     }
     app.storage
@@ -231,7 +253,7 @@ pub(super) async fn prepare(
         .into_iter()
         .map(|o| Ok((size(&o.size)?, o.key)))
         .collect::<Result<Vec<_>>>()?;
-    let (mut tx, payer) = access(&app, device, vault, true).await?;
+    let (mut tx, payer) = writing(&app, device, vault).await?;
     lock_budget(&mut tx, payer).await?;
     let released = release(&mut tx, payer).await?;
     let active: bool = sql!(
@@ -363,7 +385,7 @@ pub(super) async fn complete(
     let device = app.device(&headers).await?;
     batch(input.uploads.iter().map(|u| u.key.as_str()))?;
     // What each upload is, read in a short transaction.
-    let (mut tx, _) = access(&app, device, vault, true).await?;
+    let (mut tx, _) = writing(&app, device, vault).await?;
     let mut outcomes = Vec::with_capacity(input.uploads.len());
     for done in &input.uploads {
         let row: Option<(String, i64, bool)> = sql!(
@@ -415,9 +437,10 @@ pub(super) async fn complete(
             };
         }
     }
+    // Still pending: what cannot be removed now goes when it runs out.
     app.storage.remove(&wrong).await;
     if outcomes.iter().any(|o| matches!(o, Outcome::Landed(_))) {
-        let (mut tx, payer) = access(&app, device, vault, true).await?;
+        let (mut tx, payer) = writing(&app, device, vault).await?;
         lock_budget(&mut tx, payer).await?;
         for (i, done) in input.uploads.iter().enumerate() {
             let Outcome::Landed(size) = outcomes[i] else {
@@ -507,10 +530,10 @@ pub(super) async fn download(
     Path(vault): Path<Uuid>,
     headers: HeaderMap,
     Json(input): Json<Download>,
-) -> Result<Json<Value>> {
-    let device = app.device(&headers).await?;
+) -> Result<Response> {
+    let reader = app.reader(&headers).await?;
     batch(input.keys.iter().map(String::as_str))?;
-    let (mut tx, _) = access(&app, device, vault, false).await?;
+    let (mut tx, user) = reading(&app, &reader, vault).await?;
     let mut found = Vec::with_capacity(input.keys.len());
     for key in &input.keys {
         let row: Option<(Uuid, i64, Option<String>)> = sql!(
@@ -530,7 +553,17 @@ pub(super) async fn download(
         }
         found.push(row);
     }
+    let bytes = found.iter().flatten().map(|(_, size, _)| size).sum();
+    let limits = app.transfer.limits;
+    let used_up = limits.count(&mut tx, &reader, user, vault, bytes).await?;
     tx.commit().await.map_err(unavailable)?;
+    if let Some(used_up) = used_up {
+        if let Some(line) = used_up.log {
+            eprintln!("{line}");
+        }
+        let wait = used_up.wait.map(|s| [(header::RETRY_AFTER, s.to_string())]);
+        return Ok((S::TOO_MANY_REQUESTS, wait, ()).into_response());
+    }
     let until = SystemTime::now() + app.transfer.grant;
     let objects: Vec<Value> = input
         .keys
@@ -543,7 +576,7 @@ pub(super) async fn download(
             None => json!({"key": key, "result": "missing"}),
         })
         .collect();
-    Ok(Json(json!({ "objects": objects })))
+    Ok(Json(json!({ "objects": objects })).into_response())
 }
 
 /// The disk's blob a valid token of this kind names; 404 when the
@@ -623,7 +656,7 @@ pub(super) async fn entries(
     headers: HeaderMap,
     Query(page): Query<Page>,
 ) -> Result<Json<Value>> {
-    let device = app.device(&headers).await?;
+    let reader = app.reader(&headers).await?;
     let prefix = page.prefix;
     if !matches!(prefix.as_str(), "objects/" | "packs/")
         && !prefix
@@ -646,7 +679,7 @@ pub(super) async fn entries(
                 .to_owned()
         }
     };
-    let (mut tx, _) = access(&app, device, vault, false).await?;
+    let (mut tx, _) = reading(&app, &reader, vault).await?;
     let mut rows: Vec<(String, i64, i64)> = sql!(
         "SELECT object_key,size_bytes,floor(extract(epoch FROM completed_at)*1000)::bigint
          FROM storage_objects WHERE vault_id=$1 AND status='ready' AND starts_with(object_key,$2)

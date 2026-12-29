@@ -183,6 +183,37 @@ CREATE TABLE vault_removed_devices (
 ) STRICT;
 `,
   ],
+  [
+    4,
+    `
+-- migrations/sqlite/0008_refresh_again.sql.
+ALTER TABLE login_sessions ADD COLUMN prior_refresh_hash TEXT
+    CHECK (length(prior_refresh_hash) = 64);
+CREATE UNIQUE INDEX login_sessions_prior ON login_sessions(prior_refresh_hash);
+`,
+  ],
+  [
+    5,
+    `
+-- migrations/sqlite/0009_read_keys.sql.
+CREATE TABLE vault_read_keys (
+    id TEXT PRIMARY KEY NOT NULL CHECK (length(id) = 36),
+    vault_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    key_hash TEXT NOT NULL UNIQUE CHECK (length(key_hash) = 64),
+    name TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 64),
+    created_at INTEGER NOT NULL,
+    last_used_at INTEGER,
+    FOREIGN KEY (vault_id, account_id)
+        REFERENCES vault_members (vault_id, account_id) ON DELETE CASCADE,
+    FOREIGN KEY (account_id, device_id)
+        REFERENCES devices (account_id, id) ON DELETE CASCADE
+) STRICT;
+CREATE INDEX vault_read_keys_member ON vault_read_keys (vault_id, account_id);
+CREATE INDEX vault_read_keys_device ON vault_read_keys (device_id);
+`,
+  ],
 ];
 
 /** The tables `/readyz` looks for, as the Rust server's. */
@@ -198,4 +229,5 @@ export const TABLES = [
   "vault_removed_devices",
   "vault_pairings",
   "login_codes",
+  "vault_read_keys",
 ];

@@ -85,7 +85,7 @@ npm run test:rust    # 同一套测试跑 Rust 服务端（先 cargo build，SQL
 npm run dev          # 本机起一个，数据在 .wrangler/
 ```
 
-契约测试（`test/contract.test.ts`）只走 HTTP 和 WebSocket：登录码、续期、退出、设备列表和撤销、库和记录、Head、文件直传（准备、上传、完成、下载，地址过期、不能覆盖、预占回收，上传下载地址不带登录凭证）和列表、额度、配对、事件推送和会话结束时断开、推送 404、各种错误码。测试把地址有效期设成 4 秒（`ATOMD_GRANT_SECONDS`），好看到它过期。测试用的 Worker 入口 `test/entry.ts` 多一个 `POST /__test/invite`（相当于 Rust 的 `invite`），部署的 Worker 没有它。
+契约测试（`test/contract.test.ts`）只走 HTTP 和 WebSocket：登录码、续期、退出、设备列表和撤销、库和记录、Head、文件直传（准备、上传、完成、下载，地址过期、不能覆盖、预占回收，上传下载地址不带登录凭证）和列表、额度、只读钥匙（拿它试遍所有接口）、配对、事件推送和会话结束时断开、推送 404、各种错误码。测试把地址有效期设成 4 秒（`ATOMD_GRANT_SECONDS`），好看到它过期。测试用的 Worker 入口 `test/entry.ts` 多一个 `POST /__test/invite`（相当于 Rust 的 `invite`），部署的 Worker 没有它。
 
 用真实的 Rust 客户端测（在 atomd 主仓库里，`Server::local` 连 `127.0.0.1:<端口>`，`ATOMD_TEST_PORT` 不设时是 8787）：
 

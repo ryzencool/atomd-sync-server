@@ -61,7 +61,8 @@ pub(super) async fn list(
     Ok(Json(json!({"accountId":account,"devices":devices})))
 }
 
-/// Revokes an installation, never its encrypted heads, files or membership.
+/// Revokes an installation and the read keys it made, never its encrypted
+/// heads, files or membership.
 pub(super) async fn revoke(
     State(app): State<App>,
     axum::extract::Path(target): axum::extract::Path<Uuid>,
@@ -107,7 +108,10 @@ pub(super) async fn revoke(
         .await
         .map_err(unavailable)?;
     crate::push::drop_device(&mut tx, target).await?;
-    crate::auth::notify_ended(&mut tx, target).await?;
+    crate::read_keys::end_of_device(&mut tx, target).await?;
+    crate::auth::notify_ended(&mut tx, target)
+        .await
+        .map_err(unavailable)?;
     tx.commit().await.map_err(unavailable)?;
     // Also run on an idempotent retry if the first response was lost.
     app.auth.close_device(target)?;

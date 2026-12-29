@@ -38,7 +38,7 @@ fn parse(body: &[u8]) -> Value {
 }
 
 /// Signs in with a code as shown (dashes and all): access and refresh tokens.
-async fn sign_in(app: &Router, code: &str) -> (String, String) {
+pub(super) async fn sign_in(app: &Router, code: &str) -> (String, String) {
     let (status, body) = call(
         app,
         "/v1/session/exchange",
@@ -59,7 +59,7 @@ async fn sqlite_server() {
     let dir = scratch();
     let url = format!("sqlite://{}", dir.join("sync.db").display());
     let db = Db::Lite(db::open_sqlite(&url).await.unwrap());
-    assert_eq!(migrate::run(&db).await.unwrap(), 6);
+    assert_eq!(migrate::run(&db).await.unwrap(), 10);
     assert_eq!(migrate::run(&db).await.unwrap(), 0, "applied once");
     let files = dir.join("files");
     std::fs::create_dir_all(&files).unwrap();
@@ -513,6 +513,24 @@ async fn sqlite_server() {
     assert!(renewed["refreshExpiresIn"].as_i64().unwrap() > 30 * 86400 - 60);
     assert_eq!(renewed["expiresIn"], 3600);
     assert_eq!(call(&app, "/v1/session", &laptop, None).await.0, 401);
+    // That answer never arrived: asked again, what it gave is void; the old
+    // token is spent once the new access token is used.
+    let again = || send(&app, "POST", "/v1/session/refresh", &laptop_refresh, vec![]);
+    let (status, body) = again().await;
+    assert_eq!(status, 200);
+    let lost = renewed;
+    let renewed = parse(&body);
+    let lost = lost["accessToken"].as_str().unwrap();
+    assert_eq!(call(&app, "/v1/session", lost, None).await.0, 401);
+    // Asked who it is, before an older app has saved the new ones: not yet.
+    let used = renewed["accessToken"].as_str().unwrap();
+    assert_eq!(call(&app, "/v1/session", used, None).await.0, 200);
+    let (status, body) = again().await;
+    assert_eq!(status, 200);
+    let renewed = parse(&body);
+    let used = renewed["accessToken"].as_str().unwrap();
+    assert_eq!(call(&app, "/v1/devices", used, None).await.0, 200);
+    assert_eq!(again().await.0, 401);
     let laptop = renewed["accessToken"].as_str().unwrap().to_owned();
     assert!(matches!(
         tokio::time::timeout(Duration::from_secs(2), events.next())

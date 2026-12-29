@@ -3,6 +3,8 @@
 // the Worker. One server, the tests in order, each building on the last
 // (as a client would): sign-in, devices, vaults, heads, objects, pairings,
 // sessions ending.
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
 import { type Events, type Session, b64, b64url, call, events, get, invite, signIn, subscribe, target } from "./client";
 import { GRANT_SECONDS, QUOTA } from "./setup";
@@ -55,7 +57,7 @@ describe(`the ${target.name} server`, () => {
     const info = await get("/v1/info");
     expect(info.status).toBe(200);
     expect(info.headers.get("cache-control")).toBe("no-store");
-    expect(info.json).toEqual({ service: "atomd-sync", version: expect.any(String), signIn: "code", push: [] });
+    expect(info.json).toEqual({ service: "atomd-sync", version: expect.any(String), signIn: "code", push: [], readKeys: true });
     expect(info.text).toBe(JSON.stringify(info.json, Object.keys(info.json).sort()));
   });
 
@@ -749,6 +751,263 @@ describe("objects", () => {
   });
 });
 
+describe("read keys", () => {
+  const at = (v = vault) => `/v1/vaults/${v}/read-keys`;
+  const make = (body: unknown, token = laptop.access, v = vault) => call("POST", at(v), { token, body });
+  const drop = (id: string, token = laptop.access, v = vault) => call("DELETE", `${at(v)}/${id}`, { token });
+  const list = async () => (await get(at(), phone.access)).json.keys;
+  const object = `objects/ab/${"1".repeat(62)}`;
+  const record = b64url("keys/vault.key");
+  const reads = async (token: string, v = vault) => [
+    (await get(`/v1/vaults/${v}/state`, token)).status,
+    (await get(`/v1/vaults/${v}/records/${record}`, token)).status,
+    (await get(`/v1/vaults/${v}/entries?prefix=packs/`, token)).status,
+    (await call("POST", `/v1/vaults/${v}/objects/download`, { token, body: { keys: [object] } })).status,
+  ];
+  const all = (status: number) => [status, status, status, status];
+  let id: string;
+  let key: string;
+
+  it("makes one, shown once", async () => {
+    expect((await get(at(), laptop.access)).text).toBe('{"keys":[]}');
+    const made = await make({ name: " \u3000AI\u0085 " });
+    expect(made.status).toBe(201);
+    expect(made.headers.get("cache-control")).toBe("no-store");
+    expect(made.json).toEqual({
+      id: expect.stringMatching(/^[0-9a-f-]{36}$/),
+      key: expect.stringMatching(/^atr_[0-9a-f]{64}$/),
+      name: "AI",
+      createdAt: expect.stringMatching(/^\d{13}$/),
+    });
+    ({ id, key } = made.json);
+    expect(await list()).toEqual([
+      {
+        id,
+        name: "AI",
+        createdAt: made.json.createdAt,
+        lastUsedAt: null,
+        device: { id: laptop.device, current: false, syncDevices: [syncDevice(1)] },
+      },
+    ]);
+    expect((await get(at(), laptop.access)).json.keys[0].device.current).toBe(true);
+  });
+
+  it("reads the vault with it, as a device does", async () => {
+    expect(await reads(key)).toEqual(all(200));
+    for (const path of ["state", `records/${record}`, "entries?prefix=packs/"]) {
+      const [mine, theirs] = [await get(`/v1/vaults/${vault}/${path}`, key), await get(`/v1/vaults/${vault}/${path}`, phone.access)];
+      expect(mine.text).toBe(theirs.text);
+    }
+    const etag = (await get(`/v1/vaults/${vault}/state`, key)).headers.get("etag")!;
+    expect((await get(`/v1/vaults/${vault}/state`, key, { "if-none-match": etag })).status).toBe(304);
+    const found = (await call("POST", `/v1/vaults/${vault}/objects/download`, { token: key, body: { keys: [object] } })).json.objects[0];
+    const bytes = await fetch(new URL(found.url, `${target.base}/`));
+    expect((await bytes.arrayBuffer()).byteLength).toBe(300);
+    // Used now; written once an hour at most.
+    const used = (await list())[0].lastUsedAt;
+    expect(used).toMatch(/^\d{13}$/);
+    await reads(key);
+    expect((await list())[0].lastUsedAt).toBe(used);
+  });
+
+  it("does nothing else with it, on any route", async () => {
+    // Every route, from the Worker's own table: one added later is tried too.
+    const source = readFileSync(fileURLToPath(import.meta.resolve("../src/server.ts")), "utf8");
+    const routes = [...source.matchAll(/^ {6}\["(\/[^"]+)", \{/gm)].map((m) => m[1]);
+    expect(routes.length).toBeGreaterThanOrEqual(29);
+    const bodies: Record<string, unknown> = {
+      "POST /v1/vaults": payload("0f".repeat(16)),
+      "PUT /v1/push": { service: "apns", token: "ab".repeat(32), environment: "sandbox" },
+      "PUT /v1/vaults/:id/devices/:device": { record: b64("record") },
+      "PUT /v1/vaults/:id/heads/:device": publication(99, 0),
+      "POST /v1/vaults/:id/objects/prepare": { objects: [{ key: object, size: "300" }] },
+      "POST /v1/vaults/:id/objects/complete": { uploads: [{ key: object, uploadId: NIL }] },
+      "POST /v1/vaults/:id/objects/download": { keys: [object] },
+      "POST /v1/vaults/:id/read-keys": { name: "more" },
+    };
+    const before = (await get(`/v1/vaults/${vault}/state`, laptop.access)).text;
+    const answered: string[] = [];
+    for (const route of [...routes, "/v1/blobs/:token"]) {
+      const path = route
+        .replace(":id", route.startsWith("/v1/vaults/") ? vault : route.startsWith("/v1/devices/") ? NIL : "0".repeat(64))
+        .replace(":key", route.includes("/read-keys/") ? id : record)
+        .replace(":device", syncDevice(1))
+        .replace(":p", "9".repeat(32))
+        .replace(":token", "nope");
+      for (const method of ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH"]) {
+        const what = `${method} ${route}`;
+        const body = method === "GET" || method === "HEAD" ? undefined : (bodies[what] ?? {});
+        const query = route.endsWith("/entries") ? "?prefix=packs/" : "";
+        const { status } = await call(method, path + query, { token: key, body });
+        if (status === 200 || status === 204) {
+          answered.push(what);
+          continue;
+        }
+        // No session at all behind these two: the URL's token is the
+        // grant, and there is no push. An event socket is tried below.
+        const refused =
+          route === "/v1/blobs/:token" ? [403, 405] : what === "PUT /v1/push" ? [404] : route === "/v1/events" ? [400, 405] : [401, 405];
+        expect(refused, what).toContain(status);
+      }
+    }
+    expect(answered.sort()).toEqual(
+      [
+        ...["/readyz", "/v1/info", "/v1/vaults/:id/records/:key", "/v1/vaults/:id/state", "/v1/vaults/:id/entries"].flatMap((r) => [
+          `GET ${r}`,
+          `HEAD ${r}`,
+        ]),
+        "POST /v1/vaults/:id/objects/download",
+      ].sort(),
+    );
+    expect(await subscribe(key)).toBe(401);
+    expect((await get(`/v1/vaults/${vault}/state`, laptop.access)).text).toBe(before);
+    expect((await list()).map((k: any) => k.id)).toEqual([id]);
+    expect(await phoneEvents.quiet()).toBe(true);
+  });
+
+  it("opens no other vault, and nothing opens it but the whole key", async () => {
+    const other = await call("POST", "/v1/vaults", { token: guest.access, body: payload("0e".repeat(16)) });
+    expect(other.status).toBe(201);
+    await guestEvents.event();
+    expect(await reads(key, other.json.id)).toEqual(all(404));
+    expect(await reads(key, NIL)).toEqual(all(404));
+    for (const bad of [key.slice(4), key.slice(0, 67), `${key}0`, `atr_${key.slice(4).toUpperCase()}`, `atr_${"0".repeat(64)}`]) {
+      expect(await reads(bad), bad).toEqual(all(401));
+    }
+    // A key of the guest's vault, deleted through this one: untouched.
+    const theirs = (await make({ name: "guest" }, guest.access, other.json.id)).json;
+    expect((await drop(theirs.id)).status).toBe(204);
+    expect(await reads(theirs.key, other.json.id)).toEqual([200, 200, 200, 200]);
+    expect(await reads(theirs.key)).toEqual(all(404));
+  });
+
+  it("refuses bad names and outsiders", async () => {
+    const long = "字".repeat(63) + "𠮷";
+    const made = await make({ name: ` ${long} ` });
+    expect(made.json.name).toBe(long);
+    expect((await drop(made.json.id)).status).toBe(204);
+    for (const name of ["", " \u3000\n", `${long}x`, "a\0b"]) expect((await make({ name })).status, JSON.stringify(name)).toBe(400);
+    // Half a surrogate pair is no text.
+    const half = { token: laptop.access, body: '{"name":"\\ud800"}', headers: { "content-type": "application/json" } };
+    expect((await call("POST", at(), half)).status).toBe(400);
+    // Not white space, to either server.
+    const mark = await make({ name: "\ufeffx" });
+    expect(mark.json.name).toBe("\ufeffx");
+    expect((await drop(mark.json.id)).status).toBe(204);
+    expect((await make({})).status).toBe(422);
+    expect((await make({ name: 1 })).status).toBe(422);
+    expect((await make({ name: "x", more: 1 })).status).toBe(422);
+    expect((await call("POST", at(), { token: laptop.access, body: '{"name":"x"}' })).status).toBe(415);
+    expect((await make({ name: "x" }, "bad")).status).toBe(401);
+    expect((await make({ name: "x" }, guest.access)).status).toBe(404);
+    expect((await make({ name: "x" }, laptop.access, "nope")).status).toBe(400);
+    expect((await get(at(), guest.access)).status).toBe(404);
+    expect((await get(at(), "bad")).status).toBe(401);
+    expect((await drop(id, guest.access)).status).toBe(404);
+    expect((await drop(id, "bad")).status).toBe(401);
+    expect((await drop("nope")).status).toBe(400);
+    expect((await call("GET", `${at()}/${id}`, { token: laptop.access })).status).toBe(405);
+  });
+
+  it("keeps ten at most, and ends each at once", async () => {
+    const more = await Promise.all(Array.from({ length: 11 }, (_, n) => make({ name: `key ${n}` })));
+    expect(more.map((m) => m.status).sort()).toEqual([...Array(9).fill(201), 409, 409]);
+    for (const m of more) if (m.status === 201) expect((await drop(m.json.id)).status).toBe(204);
+    for (let i = 0; i < 2; i++) {
+      expect((await drop(id, phone.access)).status).toBe(204);
+      expect(await reads(key)).toEqual(all(401));
+      expect(await reads(key, NIL)).toEqual(all(401));
+    }
+    expect(await list()).toEqual([]);
+  });
+});
+
+// An account of its own: nobody listens to its events.
+describe("read keys of a device removed", () => {
+  let owner: Session;
+  let tablet: Session;
+  let one: string;
+  let two: string;
+  const another = async (device?: string) =>
+    signIn((await call("POST", "/v1/session/codes", { token: owner.access, body: {} })).json.code, device);
+  const make = (token: string, v = one) => call("POST", `/v1/vaults/${v}/read-keys`, { token, body: { name: "AI" } });
+  const keyOf = async (token: string, v = one): Promise<string> => {
+    const made = await make(token, v);
+    expect(made.status).toBe(201);
+    return made.json.key;
+  };
+  const register = async (token: string, n: number) =>
+    expect((await call("PUT", `/v1/vaults/${one}/devices/${syncDevice(n)}`, { token, body: { record: b64("r") } })).status).toBe(200);
+  const mark = async (token: string, n: number) =>
+    expect((await call("PUT", `/v1/vaults/${one}/devices/${syncDevice(n)}/removed`, { token, body: "mark" })).status).toBe(200);
+  const revoke = async (s: Session) =>
+    expect((await call("DELETE", `/v1/devices/${s.device}`, { token: owner.access })).status).toBe(204);
+  const reads = async (key: string, v = one) => (await get(`/v1/vaults/${v}/state`, key)).status;
+  const list = async () => (await get(`/v1/vaults/${one}/read-keys`, owner.access)).json.keys;
+
+  it("outlive its own signing out, and signing in again", async () => {
+    owner = await signIn(await invite());
+    [one, two] = await Promise.all(
+      ["0c", "0d"].map(async (id) => (await call("POST", "/v1/vaults", { token: owner.access, body: payload(id.repeat(16)) })).json.id),
+    );
+    const before = await another();
+    const key = await keyOf(before.access);
+    expect((await call("DELETE", "/v1/session", { token: before.access })).status).toBe(204);
+    expect(await reads(key)).toBe(200);
+    tablet = await another(before.device);
+    expect(tablet.device).toBe(before.device);
+    expect(await reads(key)).toBe(200);
+    const listed = await list();
+    expect(listed[0].device).toEqual({ id: tablet.device, current: false, syncDevices: [] });
+    expect((await call("DELETE", `/v1/vaults/${one}/read-keys/${listed[0].id}`, { token: owner.access })).status).toBe(204);
+  });
+
+  it("end when another device takes it off the vault, for that vault", async () => {
+    await register(tablet.access, 20);
+    const key = await keyOf(tablet.access);
+    const elsewhere = await keyOf(tablet.access, two);
+    const owners = await keyOf(owner.access);
+    // By itself, or a device nobody registered here: nothing ends.
+    await mark(tablet.access, 20);
+    await mark(owner.access, 99);
+    expect(await reads(key)).toBe(200);
+    // By another, though the mark is there already.
+    await mark(owner.access, 20);
+    expect([await reads(key), await reads(elsewhere, two), await reads(owners)]).toEqual([401, 200, 200]);
+    expect((await make(tablet.access)).status).toBe(403);
+    // Joined again, as a new vault device: until that one goes.
+    await register(tablet.access, 21);
+    const again = await keyOf(tablet.access);
+    expect((await list())[1].device).toEqual({
+      id: tablet.device,
+      current: false,
+      syncDevices: [syncDevice(20), syncDevice(21)],
+    });
+    await mark(owner.access, 21);
+    expect(await reads(again)).toBe(401);
+
+    // Signed out by another: to every vault, nobody else's.
+    expect(await reads(elsewhere, two)).toBe(200);
+    await revoke(tablet);
+    expect([await reads(elsewhere, two), await reads(owners)]).toEqual([401, 200]);
+  });
+
+  it("end also when made in the moment of the removal", async () => {
+    const ended = async (made: { status: number; json: any }, refused: number) => {
+      if (made.status === 201) expect(await reads(made.json.key)).toBe(401);
+      else expect(made.status).toBe(refused);
+    };
+    for (let n = 0; n < 5; n++) {
+      const s = await another();
+      await register(s.access, 30 + n);
+      await ended((await Promise.all([make(s.access), mark(owner.access, 30 + n)]))[0], 403);
+      await register(s.access, 50 + n);
+      await ended((await Promise.all([make(s.access), revoke(s)]))[0], 401);
+    }
+    expect((await list()).map((k: any) => k.device.id)).toEqual([owner.device]);
+  });
+});
+
 describe("pairings", () => {
   const at = `/v1/vaults/${"x"}/pairings`;
   const pairing = () => `/v1/vaults/${vault}/pairings/${"9".repeat(32)}`;
@@ -815,6 +1074,7 @@ describe("sessions ending", () => {
     expect(res.json.refreshExpiresIn).toBeGreaterThan(30 * 86400 - 60);
     expect(res.json.refreshExpiresIn).toBeLessThanOrEqual(30 * 86400);
     expect((await get("/v1/session", laptop.access)).status).toBe(401);
+    expect((await get("/v1/devices", res.json.accessToken)).status).toBe(200);
     expect((await refresh(laptop.refresh)).status).toBe(401);
     expect(await laptopEvents.closed()).toBeGreaterThan(0);
     expect(await subscribe(laptop.access)).toBe(401);
@@ -824,13 +1084,18 @@ describe("sessions ending", () => {
     expect((await get("/v1/session", laptop.access)).json).toEqual({ accountId: laptop.account, deviceId: laptop.device });
   });
 
-  it("lets one of two refreshes of the same token through", async () => {
-    const [a, b] = await Promise.all([
-      call("POST", "/v1/session/refresh", { token: laptop.refresh }),
-      call("POST", "/v1/session/refresh", { token: laptop.refresh }),
-    ]);
-    expect([a.status, b.status].sort()).toEqual([200, 401]);
-    const ok = a.status === 200 ? a : b;
+  it("refreshes again with the same token until what it gave is used", async () => {
+    const refresh = (token: string) => call("POST", "/v1/session/refresh", { token, body: {} });
+    const lost = await refresh(laptop.refresh);
+    // Asking who one is isn't using it: an older app does before saving.
+    expect((await get("/v1/session", lost.json.accessToken)).status).toBe(200);
+    const ok = await refresh(laptop.refresh);
+    expect([lost.status, ok.status]).toEqual([200, 200]);
+    // What the lost answer gave is void.
+    expect((await get("/v1/session", lost.json.accessToken)).status).toBe(401);
+    expect((await refresh(lost.json.refreshToken)).status).toBe(401);
+    expect((await get("/v1/devices", ok.json.accessToken)).status).toBe(200);
+    expect((await refresh(laptop.refresh)).status).toBe(401);
     laptop = { ...laptop, access: ok.json.accessToken, refresh: ok.json.refreshToken };
   });
 

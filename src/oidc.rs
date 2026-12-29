@@ -57,6 +57,8 @@ struct Claims {
 /// Only the subject leaves verification; email and phone never reach this service.
 pub(super) struct Verified {
     pub subject: String,
+    /// When Dino ID issued the token, in seconds since 1970.
+    pub issued: Option<u64>,
 }
 
 impl Issuer {
@@ -132,6 +134,7 @@ impl Issuer {
         }
         Ok(Verified {
             subject: claims.sub,
+            issued: claims.iat,
         })
     }
 

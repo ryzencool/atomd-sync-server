@@ -1,6 +1,6 @@
 {
   "name": "atomd-sync-server-cloudflare",
-  "version": "0.5.0",
+  "version": "0.7.0",
   "private": true,
   "description": "atomd sync server on Cloudflare Workers (Durable Object + R2)",
   "license": "AGPL-3.0-only",
